@@ -64,6 +64,10 @@ type orderStore interface {
 	ListOrders(context.Context, string) ([]domain.Order, error)
 }
 
+type CandlestickLinkRecorder interface {
+	LinkCandlestickPosition(context.Context, int64, string, string, float64) error
+}
+
 const pendingOrderStatus = "paper_armed"
 
 func (e *Engine) persistPending(p pendingEntry) {
@@ -133,15 +137,16 @@ func (e *Engine) recoverPending(ctx context.Context) error {
 }
 
 type Engine struct {
-	store     domain.PositionStore
-	candles   domain.CandleStore
-	riskCtrl  domain.RiskDecider
-	cfg       Config
-	marks     domain.MarkStore
-	mu        sync.Mutex
-	pending   map[string][]pendingEntry
-	entryGate func() bool
-	tracer    ibeval.PaperRecorder
+	store            domain.PositionStore
+	candles          domain.CandleStore
+	riskCtrl         domain.RiskDecider
+	cfg              Config
+	marks            domain.MarkStore
+	mu               sync.Mutex
+	pending          map[string][]pendingEntry
+	entryGate        func() bool
+	tracer           ibeval.PaperRecorder
+	candlestickLinks CandlestickLinkRecorder
 }
 
 // New crea un Engine que persiste en store y delega la decisión en riskCtrl.
@@ -185,6 +190,25 @@ func (e *Engine) SetEntryGate(g func() bool) *Engine {
 func (e *Engine) SetTracer(t ibeval.PaperRecorder) *Engine {
 	e.tracer = t
 	return e
+}
+
+func (e *Engine) SetCandlestickLinkRecorder(r CandlestickLinkRecorder) *Engine {
+	e.candlestickLinks = r
+	return e
+}
+
+func (e *Engine) linkCandlestick(ctx context.Context, positionID int64, ev domain.SignalEvent, entry float64) {
+	if e.candlestickLinks == nil {
+		return
+	}
+	signalKey, _ := ev.Meta["candlestick_signal_key"].(string)
+	if signalKey == "" {
+		return
+	}
+	detectionKey, _ := ev.Meta["candlestick_detection_key"].(string)
+	if err := e.candlestickLinks.LinkCandlestickPosition(ctx, positionID, signalKey, detectionKey, entry); err != nil {
+		log.Printf("paper: vinculando posición candlestick %d: %v", positionID, err)
+	}
 }
 
 func (e *Engine) trace(ctx context.Context, ev ibeval.PaperEvent) {
@@ -338,6 +362,7 @@ func (e *Engine) openPending(ctx context.Context, ev domain.SignalEvent, quantit
 	if err != nil {
 		return 0, fmt.Errorf("abriendo posición límite: %w", err)
 	}
+	e.linkCandlestick(ctx, id, ev, decision.EntryPrice)
 	return id, nil
 }
 
@@ -414,6 +439,7 @@ func (e *Engine) OnSignal(ctx context.Context, ev domain.SignalEvent) error {
 		if oerr != nil {
 			return fmt.Errorf("abriendo posición: %w", oerr)
 		}
+		e.linkCandlestick(ctx, id, ev, decision.EntryPrice)
 		e.trace(ctx, ibeval.PaperEvent{
 			EvaluationKey: evaluationKey, SignalKey: signalKey, OutboxKey: outboxKey,
 			Kind: "opened", PositionID: id, Price: decision.EntryPrice, Quantity: decision.Quantity,

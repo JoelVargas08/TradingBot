@@ -42,6 +42,8 @@ var auditCommands = map[string]bool{
 	"ibstatus": true, "ibaudit": true, "ibwhy": true, "ibtrace": true, "ibfoundation": true,
 	"ibevals": true, "ibdata": true, "ibhealth": true, "iberrors": true, "ibops": true,
 	"ibstats": true, "ibhelp": true,
+	"cpstatus": true, "cppatterns": true, "cpsignals": true, "cprejects": true,
+	"cptrades": true, "cpstats": true, "cphelp": true,
 	"weexstatus": true, "weexdata": true, "weexgaps": true, "weexbackfill": true, "weexerrors": true,
 }
 
@@ -51,6 +53,20 @@ func (d *telegramDispatcher) auditReport(command string) (func(context.Context, 
 	switch command {
 	case "ibhelp":
 		return func(context.Context, string) []string { return splitTelegram(ibHelpText(), 0) }, true
+	case "cphelp":
+		return a.reportCPHelp, true
+	case "cpstatus":
+		return a.reportCPStatus, true
+	case "cppatterns":
+		return a.reportCPPatterns, true
+	case "cpsignals":
+		return a.reportCPSignals, true
+	case "cprejects":
+		return a.reportCPRejects, true
+	case "cptrades":
+		return a.reportCPTrades, true
+	case "cpstats":
+		return a.reportCPStats, true
 	case "ibstatus":
 		return a.reportIBStatus, true
 	case "ibaudit":
@@ -95,7 +111,7 @@ func (d *telegramDispatcher) runAudit(ctx context.Context, chatID int64, command
 	if !ok {
 		return
 	}
-	if d.audit == nil && command != "ibhelp" {
+	if d.audit == nil && command != "ibhelp" && command != "cphelp" {
 		d.telegram.SendMessage(chatID, "⚪ Auditoría no disponible en este proceso (motor o controlador no iniciado).")
 		return
 	}
@@ -212,6 +228,7 @@ func (d *telegramDispatcher) Handle(ctx context.Context, m tginternal.Message) e
 		go runInvestingBullsDiag(ctx, d.store, d.telegram, chatID, args)
 	case "ibstatus", "ibaudit", "ibwhy", "ibtrace", "ibfoundation", "ibevals", "ibdata", "ibhealth",
 		"iberrors", "ibops", "ibstats", "ibhelp",
+		"cpstatus", "cppatterns", "cpsignals", "cprejects", "cptrades", "cpstats", "cphelp",
 		"weexstatus", "weexdata", "weexgaps", "weexbackfill", "weexerrors":
 		d.runAudit(ctx, chatID, m.Command, args)
 	case "strategies":

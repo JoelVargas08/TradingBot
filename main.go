@@ -277,6 +277,7 @@ func main() {
 		paperEngine = paper.New(sqliteStore, riskManager, paper.Config{}).
 			SetMarkStore(sqliteStore).
 			SetTracer(sqliteStore).
+			SetCandlestickLinkRecorder(sqliteStore).
 			SetSessionGate(tradingSession).
 			SetEntryGate(func() bool {
 				return tradingSession == nil || tradingSession.IsActive()
@@ -334,6 +335,7 @@ func main() {
 	if cfg.IBPersistenceEnabled {
 		liveEngine.SetIBRecorder(sqliteStore)
 	}
+	liveEngine.SetCandlestickRecorder(sqliteStore)
 	// Auditoría del motor: errores persistidos en ops_events y protección
 	// frente a velas recuperadas demasiado tarde (no se opera con precios viejos).
 	liveEngine.SetEngineEventRecorder(sqliteStore).SetMaxBarLag(cfg.IBMaxBarLag)

@@ -5,12 +5,12 @@
 > estrategia *Investing Bulls*). El detalle de cada fase vive en los `MEMORIA_*.md`
 > enlazados al final.
 
-- **Fecha:** 2026-10-29
+- **Fecha:** 2026-11-20
 - **Módulo Go:** `tradingview-bot` (Go 1.26.2)
 - **Repositorio:** https://github.com/JoelVargas08/TradingBot
-- **Rama de trabajo:** `feat/cierre-plan-paper` (PR a `main`; incluye `fix/telegram-controller`)
-- **Verificación (última, 2026-10-29):** `go build ./...`, `go vet ./...` limpios y
-  `go test -count=1 ./...` → **35 paquetes OK**, 0 fallos; scripts de Actions
+- **Rama de trabajo:** `feature/candlestick-patterns-paper` (mergeada a `main` el 2026-11-23)
+- **Verificación (última, 2026-11-23):** `go build ./...`, `go vet ./...` limpios y
+  `go test ./...` → **37 paquetes OK**, 0 fallos; scripts de Actions
   (controlador + estado) → **77 tests OK**; ML → **27 tests OK**.
 - **Trading real:** **deshabilitado** por defecto (LIVE off); todo corre en PAPER.
 
@@ -390,4 +390,20 @@ Plan: `PLAN_OPENCODE_CIERRE_TRADINGBOT_2026-10-28`. Detalle y evidencias en
 - **NN (WEEX BTCUSDT 1h, 8 000 velas, dev-only):** baselines con costes todas negativas; NN
   walk-forward −2.1 % (11 trades) frente a MACD +15.2 % → `gate=false`. RAM pico 97 MB. No se
   promociona; holdout intacto.
+
+---
+
+## 16. Estrategia PAPER `candlestick-patterns` (2026-11-20)
+
+Implementación aislada y auditable en rama `feature/candlestick-patterns-paper` según `PLAN_CANDLESTICK_PATTERNS_PAPER.md`, sin modificar Investing Bulls, Chandelier, workflows, secretos, configuración global ni riesgo global.
+
+- **Detector puro (`internal/candlestickpatterns/`)**: 18 patrones, evaluación determinista sobre velas cerradas/no-lookahead, contexto técnico y umbrales conservadores, conflicto `BUY` vs `SELL` sin señal, `ATR(14)` para riesgo, y `RiskPlan` con `1:2` (`SL=1×ATR`, `TP=2×ATR`); Morning Star queda `BUY` por convención.
+- **Integración PAPER**: rama aislada en `internal/strategymanager/live.go` que solo actúa si `strategy_id == candlestick-patterns`; emite `domain.StrategySignalEvent` con `Meta` `setup/stop_loss/take_profit` + auditoría (`pattern_*`, vela, `atr`, `detection_params`, claves de detección/señal). Sin fallback a Chandelier.
+- **Persistencia aditiva**: `internal/store/candlestick_events.go` con `candlestick_detections`, `candlestick_signals`, `candlestick_position_links`; migración en `internal/store/sqlite.go`; enlace opcional de posiciones PAPER en `internal/paper/paper.go` y wiring en `main.go`.
+- **Telegram/auditoría**: comandos read-only `/cpstatus`, `/cppatterns`, `/cpsignals`, `/cprejects`, `/cptrades`, `/cpstats`, `/cphelp`, documentados también en `/help` e `/ibhelp`.
+- **Documentación**: `docs/CANDLESTICK_PATTERNS_PAPER.md`.
+- **Validación:** `go build ./...`, `go vet ./...` y `go test ./...` limpios el 2026-11-23 (37 paquetes OK, incluye `internal/candlestickpatterns`, `internal/store`, `internal/paper`, `internal/strategymanager` y paquete root). No se ejecutaron PAPER/sesiones ni se activó trading real.
+- **Criterio para la siguiente sesión (2026-11-23):** Investing Bulls sigue sin operar (3 aceptadas, 0 órdenes armadas, 1 trade PAPER); proceder con `candlestick-patterns`, ya implementada, validada e integrada en `main`.
+- **Activación:** merge a `main` autorizado el 2026-11-23. En la próxima sesión PAPER: `/strategy candlestick-patterns` y `/timeframe 5m` (selección en caliente; sin cambios de workflow, secretos ni riesgo).
+- **Pendiente:** acumular 100 operaciones PAPER cerradas antes de evaluar resultados; no declarar rentabilidad antes de esa muestra.
 

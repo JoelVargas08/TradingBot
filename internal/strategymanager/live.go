@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"tradingview-bot/internal/backtest"
+	"tradingview-bot/internal/candlestickpatterns"
 	"tradingview-bot/internal/domain"
 	"tradingview-bot/internal/ibeval"
 	"tradingview-bot/internal/investingbulls"
@@ -24,14 +25,20 @@ type SignalPublisher interface {
 	Publish(context.Context, domain.SignalEvent) error
 }
 
+type CandlestickRecorder interface {
+	RecordDetection(context.Context, string, string, candlestickpatterns.Result, string, string, string) error
+}
+
 // LiveEngine evalúa la estrategia activa sobre las velas cerradas recibidas
 // desde TradingView y publica las señales en el mismo bus que ya consume el
 // processor/paper engine.
 type LiveEngine struct {
-	candles    CandleSource
-	strategies domain.StrategyStore
-	publisher  SignalPublisher
-	recorder   ibeval.Recorder
+	candles             CandleSource
+	strategies          domain.StrategyStore
+	publisher           SignalPublisher
+	recorder            ibeval.Recorder
+	candlestick         *candlestickpatterns.Detector
+	candlestickRecorder CandlestickRecorder
 
 	mu         sync.RWMutex
 	strategyID string
@@ -50,14 +57,15 @@ type LiveEngine struct {
 
 func NewLiveEngine(candles CandleSource, strategyStore domain.StrategyStore, publisher SignalPublisher) *LiveEngine {
 	return &LiveEngine{
-		candles:    candles,
-		strategies: strategyStore,
-		publisher:  publisher,
-		strategyID: "chandelier",
-		symbol:     "BTCUSDT",
-		timeframe:  "1h",
-		source:     "tradingview",
-		lastBar:    make(map[string]int64),
+		candles:     candles,
+		strategies:  strategyStore,
+		publisher:   publisher,
+		strategyID:  "chandelier",
+		symbol:      "BTCUSDT",
+		timeframe:   "1h",
+		source:      "tradingview",
+		lastBar:     make(map[string]int64),
+		candlestick: candlestickpatterns.Default(),
 	}
 }
 
@@ -66,6 +74,18 @@ func NewLiveEngine(candles CandleSource, strategyStore domain.StrategyStore, pub
 // directa (útil en pruebas y en despliegues sin persistencia V2).
 func (e *LiveEngine) SetIBRecorder(r ibeval.Recorder) *LiveEngine {
 	e.recorder = r
+	return e
+}
+
+func (e *LiveEngine) SetCandlestickDetector(d *candlestickpatterns.Detector) *LiveEngine {
+	if d != nil {
+		e.candlestick = d
+	}
+	return e
+}
+
+func (e *LiveEngine) SetCandlestickRecorder(r CandlestickRecorder) *LiveEngine {
+	e.candlestickRecorder = r
 	return e
 }
 
@@ -96,6 +116,35 @@ func (e *LiveEngine) Selection() (string, string, string) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.strategyID, e.symbol, e.timeframe
+}
+
+func (e *LiveEngine) evaluateCandlestick(ctx context.Context, sid, source string, k domain.Kline, ks []domain.Kline, idx int) error {
+	if e.candlestick == nil {
+		e.candlestick = candlestickpatterns.Default()
+	}
+	result, err := e.candlestick.Evaluate(ks)
+	if err != nil {
+		return fmt.Errorf("evaluando patrones de velas %s: %w", sid, err)
+	}
+	event, ok := result.ToSignalEvent(k.Symbol, k.Timeframe, time.Now().UTC())
+	signalKey := ""
+	if ok {
+		event.Meta["source"] = source
+		signalKey, _ = event.Meta["candlestick_signal_key"].(string)
+	}
+	if e.candlestickRecorder != nil && len(result.Detections) > 0 {
+		status := "rejected"
+		if ok {
+			status = "accepted"
+		}
+		if rerr := e.candlestickRecorder.RecordDetection(ctx, k.Symbol, k.Timeframe, result, signalKey, status, result.RejectionReason); rerr != nil {
+			return fmt.Errorf("persistiendo detección candlestick %s: %w", sid, rerr)
+		}
+	}
+	if !ok {
+		return nil
+	}
+	return e.publisher.Publish(ctx, event)
 }
 
 // OnCandle evalúa únicamente velas cerradas del símbolo/temporalidad activos.
@@ -135,6 +184,10 @@ func (e *LiveEngine) OnCandle(ctx context.Context, k domain.Kline) error {
 		return nil
 	}
 	idx := len(ks) - 1
+
+	if sid == candlestickpatterns.StrategyID {
+		return e.evaluateCandlestick(ctx, sid, source, k, ks, idx)
+	}
 
 	var dir domain.Direction
 	if sid == "chandelier" {

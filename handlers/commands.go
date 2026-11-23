@@ -286,6 +286,8 @@ func (ch *CommandsHandler) HandleHelp(chatID int64) {
 		"/iberrors [horas] - Errores recientes agrupados\n" +
 		"/ibops [strategy_id|evaluation_key] [limit] - Operaciones PAPER y motivos\n" +
 		"/ibstats [strategy_id] - Win rate, profit factor, drawdown y PnL PAPER\n" +
+		"/cphelp - Ayuda de candlestick patterns (solo lectura)\n" +
+		"/cpstatus · /cppatterns · /cpsignals · /cprejects · /cptrades · /cpstats - Auditoría Candlestick PAPER\n" +
 		"/weexstatus · /weexdata · /weexgaps · /weexbackfill · /weexerrors - Auditoría WEEX\n" +
 		"/strategies - Listar estrategias aprendidas\n" +
 		"/strategy <id> - Detalle de una estrategia\n" +
