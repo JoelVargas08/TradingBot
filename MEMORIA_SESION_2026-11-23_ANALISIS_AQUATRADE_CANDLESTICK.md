@@ -1,8 +1,8 @@
 # Memoria de sesión — 2026-11-23 — Análisis de mensajes AquaTrade y decisión Candlestick
 
 > Fecha: 2026-11-23
-> Estado: análisis completado, sin cambios de código funcional
-> Rama activa: `feature/candlestick-patterns-paper`
+> Estado: análisis completado + commit y merge a `main` autorizados por el usuario
+> Rama activa: `main` (merge de `feature/candlestick-patterns-paper`)
 
 ## Objetivo
 
@@ -69,9 +69,26 @@ plan en tiempo razonable, sin tocar IB. Pasos pendientes (requieren autorizació
    → arranque normal; monitorear `/cpstatus`, `/cpsignals`, `/cpstats`.
 4. No declarar rentabilidad antes de 100 operaciones cerradas.
 
+## Git (autorización explícita del usuario 2026-11-23)
+
+- Commit en `feature/candlestick-patterns-paper`:
+  `feat(candlestick): estrategia PAPER de patrones de velas aislada de IB`
+  (24 archivos, +2746/-27; detector, integración, persistencia, comandos, tests, docs).
+- Merge local a `main` con commit `Merge branch 'feature/candlestick-patterns-paper' into main`
+  (`--no-ff`). No se reescribió historia; los ~60 archivos «M» restantes son solo
+  ruido LF/CRLF local y no se incluyeron.
+- No se cambió `.github/workflows/paper-session.yml` (sigue con
+  `LIVE_STRATEGY: investing-bulls-mtf`). La activación es en caliente con
+  `/strategy candlestick-patterns` y `/timeframe 5m` (`handlers/market.go:98-110`
+  → `MarketDataService.SetSelection` → `LiveEngine.SetSelection`).
+- Post-merge en `main`: `go build ./...`, `go vet ./...`, `go test ./...` —
+  37 paquetes OK, 0 FAIL. Sin sesiones PAPER, sin trading real.
+
 ## Pendientes para próxima sesión
 
 - Verificar en producción el efecto del fix de idempotency cuando IB acepte una señal.
 - Corregir (si se autoriza) `handlers/market.go:46` y la respuesta de `/strategies`.
+- En la próxima sesión PAPER: `/strategy candlestick-patterns` + `/timeframe 5m`,
+  verificar `/session` y monitorear `/cpstatus`, `/cpsignals`, `/cpstats`.
 - Decidir con el usuario el calendario de sesiones IB vs Candlestick para comparar
   métricas en las mismas condiciones.
