@@ -328,6 +328,9 @@ func migrate(db *sql.DB) error {
 	if err := migrateIB(db); err != nil {
 		return err
 	}
+	if err := migrateCandlestick(db); err != nil {
+		return err
+	}
 	return migrateOps(db)
 }
 

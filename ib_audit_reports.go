@@ -1290,7 +1290,15 @@ func ibHelpText() string {
 		"/weexgaps — huecos detectados y estado de recuperación\n" +
 		"/weexbackfill [n] — últimas recuperaciones: rango, velas recibidas y errores\n" +
 		"/weexerrors [horas] — errores del proveedor con código y mensaje saneado\n\n" +
+		"<b>Candlestick patterns</b>\n" +
+		"/cpstatus — configuración efectiva y estado de la estrategia PAPER\n" +
+		"/cppatterns [n] — detecciones recientes por patrón y dirección\n" +
+		"/cpsignals [n] — señales publicadas, SL/TP y motivos de no publicación\n" +
+		"/cprejects [n] — rechazos de detección y razones\n" +
+		"/cptrades [n] — operaciones PAPER enlazadas\n" +
+		"/cpstats — métricas agregadas y por patrón\n" +
+		"/cphelp — ayuda de estilos de velas japonesas\n\n" +
 		"<b>Ejemplos</b>\n" +
-		"/ibaudit · /ibwhy · /ibtrace 3f9a2c 2 · /ibevals 48 · /iberrors 6 · /weexbackfill 5\n\n" +
+		"/ibaudit · /ibwhy · /ibtrace 3f9a2c 2 · /ibevals 48 · /iberrors 6 · /weexbackfill 5 · /cppatterns 10\n\n" +
 		"Estados: 🟢 OK · 🟡 WARN · 🔴 FAIL · ⚪ NO DATA (ausencia de datos ≠ fallo de la estrategia)."
 }
