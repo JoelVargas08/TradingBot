@@ -21,6 +21,8 @@ func (d Direction) Valid() bool {
 var ErrNotFound = errors.New("recurso no encontrado")
 var ErrDuplicate = errors.New("registro duplicado")
 
+const StrategyCandlestick = "candlestick-patterns"
+
 type SignalEvent struct {
 	StrategyID string
 	Symbol     string
@@ -33,18 +35,23 @@ type SignalEvent struct {
 }
 
 const (
-	MetaKeyRSI          = "rsi"
-	MetaKeyVolumeR      = "volume_ratio"
-	MetaKeyTrend4H      = "trend4h"
-	MetaKeyStopLoss     = "stop_loss"
-	MetaKeyTakeProfit   = "take_profit"
-	MetaKeyPartialTP    = "partial_tp"
-	MetaKeyRegime       = "regime"
-	MetaKeyConfidence   = "confidence"
-	MetaKeyProbability  = "probability"
-	MetaKeySetup        = "setup"
-	MetaKeyMainTrend    = "main_trend"
-	MetaKeyModelVersion = "model_version"
+	MetaKeyRSI           = "rsi"
+	MetaKeyVolumeR       = "volume_ratio"
+	MetaKeyTrend4H       = "trend4h"
+	MetaKeyStopLoss      = "stop_loss"
+	MetaKeyTakeProfit    = "take_profit"
+	MetaKeyStopLossPct   = "stop_loss_pct"
+	MetaKeyTakeProfitPct = "take_profit_pct"
+	MetaKeyPartialTP     = "partial_tp"
+	MetaKeyRegime        = "regime"
+	MetaKeyConfidence    = "confidence"
+	MetaKeyProbability   = "probability"
+	MetaKeySetup         = "setup"
+	MetaKeySignalKey     = "signal_key"
+	MetaKeyCandleSignal  = "candlestick_signal_key"
+	MetaKeyCandleDetect  = "candlestick_detection_key"
+	MetaKeyMainTrend     = "main_trend"
+	MetaKeyModelVersion  = "model_version"
 )
 
 func (e SignalEvent) Valid() error {
@@ -223,6 +230,7 @@ const (
 
 type Position struct {
 	ID         int64
+	SignalKey  string
 	StrategyID string
 	Symbol     string
 	Timeframe  string

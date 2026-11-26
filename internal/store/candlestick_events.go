@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"tradingview-bot/internal/candlestickpatterns"
@@ -45,6 +46,10 @@ CREATE TABLE IF NOT EXISTS candlestick_signals (
 	stop_loss     REAL NOT NULL DEFAULT 0,
 	take_profit   REAL NOT NULL DEFAULT 0,
 	version       TEXT NOT NULL DEFAULT '',
+	execution_status TEXT NOT NULL DEFAULT 'pending',
+	execution_reason TEXT NOT NULL DEFAULT '',
+	position_id   INTEGER NOT NULL DEFAULT 0,
+	executed_at   INTEGER NOT NULL DEFAULT 0,
 	created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cp_signals_status ON candlestick_signals(status, created_at DESC);
@@ -63,6 +68,30 @@ CREATE INDEX IF NOT EXISTS idx_cp_links_signal ON candlestick_position_links(sig
 func migrateCandlestick(db *sql.DB) error {
 	if _, err := db.Exec(candlestickSchema); err != nil {
 		return fmt.Errorf("migrando persistencia candlestick: %w", err)
+	}
+	for _, stmt := range []string{
+		"ALTER TABLE candlestick_signals ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'pending'",
+		"ALTER TABLE candlestick_signals ADD COLUMN execution_reason TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE candlestick_signals ADD COLUMN position_id INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE candlestick_signals ADD COLUMN executed_at INTEGER NOT NULL DEFAULT 0",
+	} {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("migrando ejecución candlestick: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) RecordCandlestickExecution(ctx context.Context, signalKey, status, reason string, positionID int64) error {
+	if signalKey == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE candlestick_signals
+		SET execution_status = ?, execution_reason = ?, position_id = ?, executed_at = ?
+		WHERE signal_key = ?`, status, reason, positionID, time.Now().UTC().UnixMilli(), signalKey)
+	if err != nil {
+		return fmt.Errorf("registrando ejecución candlestick: %w", err)
 	}
 	return nil
 }
@@ -196,30 +225,36 @@ func (s *Store) RecentCandlestickDetections(ctx context.Context, limit int) ([]C
 }
 
 type CandlestickSignalRow struct {
-	SignalKey    string
-	DetectionKey string
-	PatternID    string
-	Direction    string
-	Symbol       string
-	Timeframe    string
-	BarTS        time.Time
-	Status       string
-	Reason       string
-	StopLoss     float64
-	TakeProfit   float64
-	Version      string
-	CreatedAt    time.Time
+	SignalKey       string
+	DetectionKey    string
+	PatternID       string
+	Direction       string
+	Symbol          string
+	Timeframe       string
+	BarTS           time.Time
+	Status          string
+	Reason          string
+	StopLoss        float64
+	TakeProfit      float64
+	Version         string
+	ExecutionStatus string
+	ExecutionReason string
+	PositionID      int64
+	ExecutedAt      time.Time
+	CreatedAt       time.Time
 }
 
 func scanCandlestickSignal(rows *sql.Rows) (CandlestickSignalRow, error) {
 	var row CandlestickSignalRow
-	var barTS, createdAt int64
+	var barTS, createdAt, executedAt int64
 	if err := rows.Scan(&row.SignalKey, &row.DetectionKey, &row.PatternID, &row.Direction,
 		&row.Symbol, &row.Timeframe, &barTS, &row.Status, &row.Reason, &row.StopLoss,
-		&row.TakeProfit, &row.Version, &createdAt); err != nil {
+		&row.TakeProfit, &row.Version, &row.ExecutionStatus, &row.ExecutionReason,
+		&row.PositionID, &executedAt, &createdAt); err != nil {
 		return row, err
 	}
 	row.BarTS = time.UnixMilli(barTS)
+	row.ExecutedAt = time.UnixMilli(executedAt)
 	row.CreatedAt = time.UnixMilli(createdAt)
 	return row, nil
 }
@@ -230,7 +265,8 @@ func (s *Store) RecentCandlestickSignals(ctx context.Context, limit int) ([]Cand
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT signal_key, detection_key, pattern_id, direction, symbol, timeframe, bar_ts,
-		       status, reason, stop_loss, take_profit, version, created_at
+		       status, reason, stop_loss, take_profit, version,
+		       execution_status, execution_reason, position_id, executed_at, created_at
 		FROM candlestick_signals ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("consultando señales candlestick: %w", err)
@@ -253,7 +289,8 @@ func (s *Store) CandlestickRejections(ctx context.Context, limit int) ([]Candles
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT signal_key, detection_key, pattern_id, direction, symbol, timeframe, bar_ts,
-		       status, reason, stop_loss, take_profit, version, created_at
+		       status, reason, stop_loss, take_profit, version,
+		       execution_status, execution_reason, position_id, executed_at, created_at
 		FROM candlestick_signals WHERE status = 'rejected' ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("consultando rechazos candlestick: %w", err)
@@ -282,6 +319,11 @@ type CandlestickTradeRow struct {
 	ExitTS     time.Time
 	EntryPrice float64
 	ExitPrice  float64
+	StopLoss   float64
+	TakeProfit float64
+	ExitReason string
+	Fees       float64
+	Slippage   float64
 	NetPnL     float64
 }
 
@@ -292,6 +334,8 @@ func (s *Store) CandlestickTrades(ctx context.Context, limit int) ([]Candlestick
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT l.position_id, l.signal_key, s.pattern_id, p.symbol, p.timeframe, p.side, p.status,
 		       p.entry_ts, COALESCE(p.exit_ts, 0), p.entry_price, COALESCE(p.exit_price, 0),
+		       COALESCE(p.stop_loss, 0), COALESCE(p.take_profit, 0), COALESCE(p.exit_reason, ''),
+		       COALESCE(p.entry_fee + p.exit_fee, 0), COALESCE(p.slippage_entry + p.slippage_exit, 0),
 		       COALESCE(p.net_pnl, 0)
 		FROM candlestick_position_links l
 		JOIN positions p ON p.id = l.position_id
@@ -306,7 +350,8 @@ func (s *Store) CandlestickTrades(ctx context.Context, limit int) ([]Candlestick
 		var row CandlestickTradeRow
 		var entryTS, exitTS int64
 		if err := rows.Scan(&row.PositionID, &row.SignalKey, &row.PatternID, &row.Symbol, &row.Timeframe,
-			&row.Side, &row.Status, &entryTS, &exitTS, &row.EntryPrice, &row.ExitPrice, &row.NetPnL); err != nil {
+			&row.Side, &row.Status, &entryTS, &exitTS, &row.EntryPrice, &row.ExitPrice,
+			&row.StopLoss, &row.TakeProfit, &row.ExitReason, &row.Fees, &row.Slippage, &row.NetPnL); err != nil {
 			return nil, err
 		}
 		row.EntryTS = time.UnixMilli(entryTS)

@@ -48,10 +48,42 @@ func invalidationWindow(id PatternID) int {
 	}
 }
 
+func buildPercentRiskPlan(cfg Config, detection Detection, entry float64) (RiskPlan, bool, string) {
+	stopDistance := entry * cfg.StopLossPct
+	targetDistance := entry * cfg.TakeProfitPct
+	if stopDistance <= 0 || targetDistance <= 0 {
+		return RiskPlan{}, false, "rejected_missing_risk_parameters"
+	}
+	if targetDistance+1e-9 < stopDistance*cfg.RiskReward {
+		return RiskPlan{}, false, "rejected_risk_reward_below_min"
+	}
+	stop := entry - stopDistance
+	target := entry + targetDistance
+	if detection.Direction == domain.DirectionSell {
+		stop = entry + stopDistance
+		target = entry - targetDistance
+	}
+	if stop <= 0 || target <= 0 || (detection.Direction == domain.DirectionBuy && stop >= entry) || (detection.Direction == domain.DirectionSell && stop <= entry) {
+		return RiskPlan{}, false, "rejected_missing_risk_parameters"
+	}
+	if detection.Params == nil {
+		detection.Params = map[string]float64{}
+	}
+	detection.Params["stop_loss_pct"] = cfg.StopLossPct
+	detection.Params["take_profit_pct"] = cfg.TakeProfitPct
+	detection.Params["stop_loss"] = stop
+	detection.Params["take_profit"] = target
+	detection.Params["risk_reward"] = targetDistance / stopDistance
+	return RiskPlan{StopLoss: stop, TakeProfit: target, StopSource: "percent"}, true, ""
+}
+
 func BuildRiskPlan(cfg Config, detection Detection, candles []domain.Kline, idx int) (RiskPlan, bool, string) {
 	entry := detection.OHLC.Close
 	if entry <= 0 || !detection.Direction.Valid() {
 		return RiskPlan{}, false, "rejected_missing_risk_parameters"
+	}
+	if cfg.EffectiveRiskMode() == "percent" {
+		return buildPercentRiskPlan(cfg, detection, entry)
 	}
 	atrValue, ok := ATR(candles, idx, cfg.ATRPeriod)
 	if !ok {

@@ -49,7 +49,11 @@ jobs:
       MODE: paper
       MARKET_DATA_PROVIDER: weex
       TRADING_SYMBOL: BTCUSDT
-      TRADING_TIMEFRAME: 1h
+      TRADING_TIMEFRAME: 5m
+      PRIMARY_STRATEGY: candlestick-patterns
+      CANDLESTICK_PRIMARY: "true"
+      CANDLESTICK_DETECTION_TIMEFRAME: 5m
+      CANDLESTICK_SHADOW: "false"
       WEEX_PRICE_TYPE: LAST_PRICE
       # Backfill acotado: la evaluación IB en vivo solo necesita ~300 velas por
       # timeframe. Pedir miles de golpe agotaba el rate limit de WEEX; con 500
@@ -92,16 +96,8 @@ jobs:
       INVESTING_BULLS_CONFIRM_TIMEFRAME: 5m
       INVESTING_BULLS_CONFIRM_5M: "true"
       INVESTING_BULLS_SYMBOL: BTCUSDT
-      # Selector estable: el alias "investing-bulls-mtf" elige la estrategia MTF
-      # activa más reciente de BTCUSDT con timeframes 1h/15m/5m.  Un ID
-      # explícito (input o variable del repo) se valida y, si no es válido,
-      # Investing Bulls no arranca: nunca se sustituye por otra estrategia.
-      INVESTING_BULLS_STRATEGY_ID: ${{ inputs.strategy_id || vars.INVESTING_BULLS_STRATEGY_ID || 'investing-bulls-mtf' }}
-      # El motor compartido opera Investing Bulls: LIVE_STRATEGY con el alias
-      # estable resuelve la estrategia MTF activa y la activa. Con "none" IB
-      # quedaba deshabilitado (el alias tiene prioridad y bloqueaba la
-      # evaluación). Chandelier solo actuaría si se pide de forma explícita.
-      LIVE_STRATEGY: investing-bulls-mtf
+      INVESTING_BULLS_STRATEGY_ID: ""
+      LIVE_STRATEGY: candlestick-patterns
 
       RISK_ENABLED: "true"
       DB_FILE: data/bot.db
@@ -130,7 +126,18 @@ jobs:
             echo "::error::Este workflow solo puede ejecutarse en modo PAPER."
             exit 1
           fi
-          echo "Modo PAPER confirmado. Investing Bulls solicitado: ${INVESTING_BULLS_STRATEGY_ID}; motor compartido: ${LIVE_STRATEGY}."
+          if [[ "${CANDLESTICK_PRIMARY}" != "true" || "${PRIMARY_STRATEGY}" != "candlestick-patterns" ]]; then
+            echo "::error::Candlestick Primary debe estar activo y ser inequívoco."
+            exit 1
+          fi
+          if [[ "${LIVE_STRATEGY}" != "candlestick-patterns" || -n "${INVESTING_BULLS_STRATEGY_ID}" ]]; then
+            echo "::error::El motor debe ser candlestick-patterns sin selector Investing Bulls."
+            exit 1
+          fi
+          echo "PRIMARY_STRATEGY=candlestick-patterns"
+          echo "Investing Bulls: disabled_for_entries (candlestick_primary)"
+          echo "Chandelier: disabled"
+          echo "Modo PAPER confirmado. Motor compartido: ${LIVE_STRATEGY}; detección: ${CANDLESTICK_DETECTION_TIMEFRAME}."
 
       - name: Restore approved ML model
         id: ml_model
@@ -337,7 +344,9 @@ jobs:
             echo "- Disparo: ${GITHUB_EVENT_NAME}; sesión manual: ${{ github.event.inputs.manual_session || 'false' }}"
             echo "- Estado restaurado desde: ${{ steps.restore.outputs.source || 'no restaurado' }}"
             echo "- Estado archivado: ${{ steps.archive.outputs.saved || 'no' }} (${{ steps.archive.outputs.artifact || 'sin artefacto' }})"
-            echo "- Investing Bulls solicitado: \`${INVESTING_BULLS_STRATEGY_ID}\`; motor compartido: \`${LIVE_STRATEGY}\`"
+            echo "- Selector: \`PRIMARY_STRATEGY=${PRIMARY_STRATEGY}\`; motor compartido: \`${LIVE_STRATEGY}\`"
+            echo "- Investing Bulls: disabled_for_entries (candlestick_primary); Chandelier: disabled"
+            echo "- Temporalidad de detección: \`${CANDLESTICK_DETECTION_TIMEFRAME}\`"
             echo "- Modo: PAPER (sin órdenes reales)"
             echo ""
             if [[ -f data/bot.db ]]; then

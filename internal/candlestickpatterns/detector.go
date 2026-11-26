@@ -53,6 +53,10 @@ func (d *Detector) Evaluate(candles []domain.Kline) (Result, error) {
 		result.RejectionReason = "insufficient_data"
 		return result, nil
 	}
+	if lookback := d.cfg.LookbackBars; lookback > 0 && len(candles) > lookback {
+		candles = candles[len(candles)-lookback:]
+	}
+	result.Bars = len(candles)
 	idx := len(candles) - 1
 	if !candles[idx].Closed {
 		result.RejectionReason = "candle_not_closed"
@@ -65,6 +69,9 @@ func (d *Detector) Evaluate(candles []domain.Kline) (Result, error) {
 			continue
 		}
 		direction := d.cfg.DirectionFor(id, baseDirection(id))
+		if detectionParams == nil {
+			detectionParams = map[string]float64{}
+		}
 		detection := Detection{
 			ID: id, Direction: direction, BarTS: bar.Start,
 			OHLC:   OHLC{Open: bar.Open, High: bar.High, Low: bar.Low, Close: bar.Close},
@@ -138,12 +145,19 @@ func (r Result) ToSignalEvent(symbol, timeframe string, now time.Time) (domain.S
 			"bar_close":              r.Chosen.OHLC.Close,
 			"detection_params":       r.Chosen.Params,
 			"atr":                    r.Risk.ATR,
+			"risk_mode":              r.Risk.StopSource,
 			"stop_source":            r.Risk.StopSource,
 			domain.MetaKeyStopLoss:   r.Risk.StopLoss,
 			domain.MetaKeyTakeProfit: r.Risk.TakeProfit,
 		},
 	}
-	event.Meta["candlestick_signal_key"] = event.IdempotencyKey()
-	event.Meta["candlestick_detection_key"] = r.Chosen.Key()
+	if pct, ok := r.Chosen.Params["stop_loss_pct"]; ok {
+		event.Meta[domain.MetaKeyStopLossPct] = pct
+	}
+	if pct, ok := r.Chosen.Params["take_profit_pct"]; ok {
+		event.Meta[domain.MetaKeyTakeProfitPct] = pct
+	}
+	event.Meta[domain.MetaKeyCandleSignal] = event.IdempotencyKey()
+	event.Meta[domain.MetaKeyCandleDetect] = r.Chosen.Key()
 	return event, true
 }

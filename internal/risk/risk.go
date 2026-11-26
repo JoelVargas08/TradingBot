@@ -87,6 +87,8 @@ func New(store domain.PositionStore, cfg Config) *Manager {
 
 var ErrClosed = errors.New("posiciones deshabilitadas por kill-switch")
 
+const rrEpsilon = 1e-9
+
 // KillSwitchEvent registra cada vez que el kill-switch se dispara: cuándo,
 // qué drawdown lo activó, la política aplicada y qué posiciones se cerraron.
 // Nunca contiene secretos ni credenciales.
@@ -200,7 +202,7 @@ func (m *Manager) Evaluate(ctx context.Context, ev domain.SignalEvent) (Decision
 	}
 
 	rr := ratioRR(d.EntryPrice, d.StopLoss, d.TakeProfit)
-	if rr < m.cfg.MinRR {
+	if rr+rrEpsilon < m.cfg.MinRR {
 		d.Allowed = false
 		d.Reason = fmt.Sprintf("R/R %.1f:1 menor que mínimo %.1f:1", rr, m.cfg.MinRR)
 		return d, nil
@@ -366,6 +368,12 @@ func (m *Manager) OnSignal(ctx context.Context, ev domain.SignalEvent) error {
 }
 
 func metaStop(ev domain.SignalEvent, entry, defaultPct float64) float64 {
+	if pct, ok := metaFloat(ev.Meta, domain.MetaKeyStopLossPct); ok && pct > 0 {
+		if ev.Direction == domain.DirectionBuy {
+			return entry * (1 - pct)
+		}
+		return entry * (1 + pct)
+	}
 	if sl, ok := metaFloat(ev.Meta, domain.MetaKeyStopLoss); ok && sl > 0 {
 		return sl
 	}
@@ -376,6 +384,12 @@ func metaStop(ev domain.SignalEvent, entry, defaultPct float64) float64 {
 }
 
 func metaTarget(ev domain.SignalEvent, entry, stop, minRR float64) float64 {
+	if pct, ok := metaFloat(ev.Meta, domain.MetaKeyTakeProfitPct); ok && pct > 0 {
+		if ev.Direction == domain.DirectionBuy {
+			return entry * (1 + pct)
+		}
+		return entry * (1 - pct)
+	}
 	if tp, ok := metaFloat(ev.Meta, domain.MetaKeyTakeProfit); ok && tp > 0 {
 		return tp
 	}

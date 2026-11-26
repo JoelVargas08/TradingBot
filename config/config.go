@@ -105,11 +105,23 @@ type Config struct {
 	IBValidationMinTrades  int
 	IBValidationMinWinRate float64
 	IBMaxStopPct           float64
-	IBWFFolds              int
-	IBWFTrainPct           float64
-	IBWFOOSPct             float64
-	IBWFStepPct            float64
-	IBRetrainHours         int
+
+	PrimaryStrategy          string
+	CandlestickPrimary       bool
+	CandleDetectionTimeframe string
+	CandlestickShadow        bool
+
+	// Candlestick Patterns: riesgo porcentual aislado del resto de estrategias.
+	CandleRiskMode      string
+	CandleStopLossPct   float64
+	CandleTakeProfitPct float64
+	CandleLookbackBars  int
+
+	IBWFFolds      int
+	IBWFTrainPct   float64
+	IBWFOOSPct     float64
+	IBWFStepPct    float64
+	IBRetrainHours int
 
 	// Persistencia V2 de evaluaciones, Outbox y recibos IB.
 	IBPersistenceEnabled   bool
@@ -220,11 +232,22 @@ func Load() (*Config, error) {
 		IBValidationMinTrades:  getEnvInt("INVESTING_BULLS_VALIDATION_MIN_TRADES", 100),
 		IBValidationMinWinRate: getEnvFloat("INVESTING_BULLS_VALIDATION_MIN_WIN_RATE", 0.75),
 		IBMaxStopPct:           getEnvFloat("INVESTING_BULLS_MAX_STOP", 0.02),
-		IBWFFolds:              getEnvInt("INVESTING_BULLS_WF_FOLDS", 4),
-		IBWFTrainPct:           getEnvFloat("INVESTING_BULLS_WF_TRAIN_PCT", 0.60),
-		IBWFOOSPct:             getEnvFloat("INVESTING_BULLS_WF_OOS_PCT", 0.10),
-		IBWFStepPct:            getEnvFloat("INVESTING_BULLS_WF_STEP_PCT", 0.10),
-		IBRetrainHours:         getEnvInt("INVESTING_BULLS_RETRAIN_HOURS", 24),
+
+		PrimaryStrategy:          strings.TrimSpace(getEnv("PRIMARY_STRATEGY", "")),
+		CandlestickPrimary:       getEnvBool("CANDLESTICK_PRIMARY", false),
+		CandleDetectionTimeframe: strings.ToLower(strings.TrimSpace(getEnv("CANDLESTICK_DETECTION_TIMEFRAME", "5m"))),
+		CandlestickShadow:        getEnvBool("CANDLESTICK_SHADOW", false),
+
+		CandleRiskMode:      getEnv("CANDLESTICK_RISK_MODE", "percent"),
+		CandleStopLossPct:   getEnvFloat("CANDLESTICK_STOP_LOSS_PCT", 0.0015),
+		CandleTakeProfitPct: getEnvFloat("CANDLESTICK_TAKE_PROFIT_PCT", 0.003),
+		CandleLookbackBars:  getEnvInt("CANDLESTICK_LOOKBACK_BARS", 3),
+
+		IBWFFolds:      getEnvInt("INVESTING_BULLS_WF_FOLDS", 4),
+		IBWFTrainPct:   getEnvFloat("INVESTING_BULLS_WF_TRAIN_PCT", 0.60),
+		IBWFOOSPct:     getEnvFloat("INVESTING_BULLS_WF_OOS_PCT", 0.10),
+		IBWFStepPct:    getEnvFloat("INVESTING_BULLS_WF_STEP_PCT", 0.10),
+		IBRetrainHours: getEnvInt("INVESTING_BULLS_RETRAIN_HOURS", 24),
 
 		// Persistencia V2 de Investing Bulls. Activa por defecto: la rama de
 		// integración necesita recuperación de señales, no solo un bus en memoria.
@@ -246,6 +269,21 @@ func Load() (*Config, error) {
 	}
 	if cfg.Mode != "paper" && cfg.Mode != "live" {
 		return nil, fmt.Errorf("TRADING_MODE/MODE inválido: use paper o live (dado %q)", cfg.Mode)
+	}
+	if cfg.CandleDetectionTimeframe == "" {
+		cfg.CandleDetectionTimeframe = "5m"
+	}
+	if cfg.PrimaryStrategy != "" && !strings.EqualFold(cfg.PrimaryStrategy, "candlestick-patterns") {
+		return nil, fmt.Errorf("PRIMARY_STRATEGY inválido: solo se admite candlestick-patterns (dado %q)", cfg.PrimaryStrategy)
+	}
+	if strings.EqualFold(cfg.PrimaryStrategy, "candlestick-patterns") {
+		cfg.CandlestickPrimary = true
+	}
+	if cfg.CandlestickPrimary && cfg.CandleDetectionTimeframe != "5m" {
+		return nil, fmt.Errorf("CANDLESTICK_DETECTION_TIMEFRAME=%q no válido con Candlestick Primary: use 5m", cfg.CandleDetectionTimeframe)
+	}
+	if cfg.CandlestickPrimary && cfg.Mode != "paper" {
+		return nil, errors.New("Candlestick Primary solo puede ejecutarse en TRADING_MODE=paper")
 	}
 	adminChatID, err := getEnvInt64("TELEGRAM_ADMIN_CHAT_ID", 0)
 	if err != nil {

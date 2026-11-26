@@ -65,7 +65,15 @@ func ibShort(s string, n int) string {
 // propio informe como "no disponible", nunca como fallo de la estrategia.
 func newAuditSources(cfg *config.Config, st *store.Store, engine *strategymanager.LiveEngine, weex *ingest.WeexProvider,
 	market *ingest.MarketDataService, sess *session.Manager, rt strategyRuntime, symbol string) *auditSources {
-	a := &auditSources{store: st, symbol: symbol, now: time.Now, loc: havanaLocation()}
+	a := &auditSources{
+		store:              st,
+		symbol:             symbol,
+		now:                time.Now,
+		loc:                havanaLocation(),
+		candlestickPrimary: rt.CandlestickPrimary,
+		primarySource:      rt.PrimarySource,
+		detectionTimeframe: rt.DetectionTimeframe,
+	}
 	defaults := []string{"1h", "15m", "5m"}
 	for i, tf := range []string{cfg.IBMainTimeframe, cfg.IBEntryTimeframe, cfg.IBConfirmTimeframe} {
 		if strings.TrimSpace(tf) == "" {

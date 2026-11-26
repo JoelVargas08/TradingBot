@@ -43,7 +43,7 @@ var auditCommands = map[string]bool{
 	"ibevals": true, "ibdata": true, "ibhealth": true, "iberrors": true, "ibops": true,
 	"ibstats": true, "ibhelp": true,
 	"cpstatus": true, "cppatterns": true, "cpsignals": true, "cprejects": true,
-	"cptrades": true, "cpstats": true, "cphelp": true,
+	"cptrades": true, "cpopen": true, "cphealth": true, "cpcontroller": true, "cpstats": true, "cphelp": true,
 	"weexstatus": true, "weexdata": true, "weexgaps": true, "weexbackfill": true, "weexerrors": true,
 }
 
@@ -65,6 +65,12 @@ func (d *telegramDispatcher) auditReport(command string) (func(context.Context, 
 		return a.reportCPRejects, true
 	case "cptrades":
 		return a.reportCPTrades, true
+	case "cpopen":
+		return a.reportCPOpen, true
+	case "cphealth":
+		return a.reportCPHealth, true
+	case "cpcontroller":
+		return a.reportCPController, true
 	case "cpstats":
 		return a.reportCPStats, true
 	case "ibstatus":
@@ -228,7 +234,7 @@ func (d *telegramDispatcher) Handle(ctx context.Context, m tginternal.Message) e
 		go runInvestingBullsDiag(ctx, d.store, d.telegram, chatID, args)
 	case "ibstatus", "ibaudit", "ibwhy", "ibtrace", "ibfoundation", "ibevals", "ibdata", "ibhealth",
 		"iberrors", "ibops", "ibstats", "ibhelp",
-		"cpstatus", "cppatterns", "cpsignals", "cprejects", "cptrades", "cpstats", "cphelp",
+		"cpstatus", "cppatterns", "cpsignals", "cprejects", "cptrades", "cpopen", "cphealth", "cpcontroller", "cpstats", "cphelp",
 		"weexstatus", "weexdata", "weexgaps", "weexbackfill", "weexerrors":
 		d.runAudit(ctx, chatID, m.Command, args)
 	case "strategies":

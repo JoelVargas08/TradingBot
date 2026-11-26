@@ -221,11 +221,13 @@ CREATE TABLE IF NOT EXISTS marks (
 
 // positionsTableDDL define el libro de posiciones. La unicidad "una posición
 // abierta por estrategia/símbolo/temporalidad" la impone el índice parcial
-// idx_positions_one_open (ver migratePositions), no una restricción de tabla:
-// el histórico de operaciones cerradas debe poder crecer sin límite.
+// idx_positions_one_open (ver migratePositions), no una restricción de tabla.
+// candlestick-patterns queda excluido: permite varias señales simultáneas,
+// deduplicadas por signal_key y limitadas por el riesgo global.
 const positionsTableDDL = `
 CREATE TABLE IF NOT EXISTS positions (
 	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	signal_key   TEXT NOT NULL DEFAULT '',
 	strategy_id  TEXT NOT NULL,
 	symbol       TEXT NOT NULL,
 	timeframe    TEXT NOT NULL DEFAULT '',
@@ -257,7 +259,7 @@ CREATE TABLE IF NOT EXISTS positions (
 
 // positionsColumns es la lista de columnas que se copia al reconstruir la
 // tabla de una base antigua.
-const positionsColumns = `id, strategy_id, symbol, timeframe, side, entry_ts, entry_price,
+const positionsColumns = `id, signal_key, strategy_id, symbol, timeframe, side, entry_ts, entry_price,
 	stop_loss, take_profit, quantity, risk_amount, status, exit_ts, exit_price, pnl,
 	partial_tp, partial_qty, partial_pnl, exit_reason, entry_fee, exit_fee,
 	slippage_entry, slippage_exit, gross_pnl, net_pnl, r_multiple, duration_ms, ambiguous_bar`
@@ -283,6 +285,7 @@ func migrate(db *sql.DB) error {
 		"ALTER TABLE strategies ADD COLUMN spec TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE strategies ADD COLUMN error_msg TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE strategies ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE positions ADD COLUMN signal_key TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE positions ADD COLUMN exit_reason TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE positions ADD COLUMN entry_fee REAL NOT NULL DEFAULT 0",
 		"ALTER TABLE positions ADD COLUMN exit_fee REAL NOT NULL DEFAULT 0",
@@ -364,9 +367,11 @@ func migratePositions(db *sql.DB) error {
 		}
 	}
 	for _, stmt := range []string{
+		"DROP INDEX IF EXISTS idx_positions_one_open",
 		"CREATE INDEX IF NOT EXISTS idx_positions_open ON positions(status, strategy_id)",
 		"CREATE INDEX IF NOT EXISTS idx_positions_closed ON positions(status, exit_ts)",
-		"CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_one_open ON positions(strategy_id, symbol, timeframe) WHERE status = 'open'",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_one_open ON positions(strategy_id, symbol, timeframe) WHERE status = 'open' AND strategy_id <> 'candlestick-patterns'",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_signal_key ON positions(signal_key) WHERE status = 'open' AND signal_key <> ''",
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			return fmt.Errorf("creando índices de positions: %w", err)
@@ -697,9 +702,9 @@ func (s *Store) Marks(ctx context.Context) ([]domain.Mark, error) {
 func (s *Store) OpenPosition(ctx context.Context, p domain.Position) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO positions
-			(strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, partial_tp, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`,
-		p.StrategyID, p.Symbol, p.Timeframe, string(p.Side), p.EntryTS.UnixMilli(),
+			(signal_key, strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, partial_tp, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`,
+		p.SignalKey, p.StrategyID, p.Symbol, p.Timeframe, string(p.Side), p.EntryTS.UnixMilli(),
 		p.EntryPrice, p.StopLoss, p.TakeProfit, p.Quantity, p.RiskAmount, p.PartialTP)
 	if err != nil {
 		return 0, fmt.Errorf("abriendo posición: %w", err)
@@ -723,9 +728,9 @@ func (s *Store) ClosePosition(ctx context.Context, id int64, exitPrice float64, 
 	var side string
 	var entryTS int64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, status, partial_qty, partial_pnl
+		SELECT id, signal_key, strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, status, partial_qty, partial_pnl
 		FROM positions
-		WHERE id = ?`, id).Scan(&p.ID, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS, &p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.Quantity, &p.RiskAmount, &p.Status, &p.PartialQty, &p.PartialPnL)
+		WHERE id = ?`, id).Scan(&p.ID, &p.SignalKey, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS, &p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.Quantity, &p.RiskAmount, &p.Status, &p.PartialQty, &p.PartialPnL)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, domain.ErrNotFound
 	}
@@ -820,9 +825,9 @@ func (s *Store) PartialClosePosition(ctx context.Context, id int64, closeQty, ex
 	var side string
 	var entryTS int64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, status, partial_qty, partial_pnl
+		SELECT id, signal_key, strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, status, partial_qty, partial_pnl
 		FROM positions
-		WHERE id = ?`, id).Scan(&p.ID, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS, &p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.Quantity, &p.RiskAmount, &p.Status, &p.PartialQty, &p.PartialPnL)
+		WHERE id = ?`, id).Scan(&p.ID, &p.SignalKey, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS, &p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.Quantity, &p.RiskAmount, &p.Status, &p.PartialQty, &p.PartialPnL)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, domain.ErrNotFound
 	}
@@ -890,7 +895,7 @@ func (s *Store) PartialClosePosition(ctx context.Context, id int64, closeQty, ex
 
 func (s *Store) OpenPositions(ctx context.Context) ([]domain.Position, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, status, partial_tp, partial_qty, partial_pnl
+		SELECT id, signal_key, strategy_id, symbol, timeframe, side, entry_ts, entry_price, stop_loss, take_profit, quantity, risk_amount, status, partial_tp, partial_qty, partial_pnl
 		FROM positions
 		WHERE status = 'open'
 		ORDER BY entry_ts`)
@@ -903,7 +908,7 @@ func (s *Store) OpenPositions(ctx context.Context) ([]domain.Position, error) {
 		var p domain.Position
 		var side string
 		var entryTS int64
-		if err := rows.Scan(&p.ID, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS,
+		if err := rows.Scan(&p.ID, &p.SignalKey, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS,
 			&p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.Quantity, &p.RiskAmount, &p.Status,
 			&p.PartialTP, &p.PartialQty, &p.PartialPnL); err != nil {
 			return nil, fmt.Errorf("escaneando posición: %w", err)
@@ -920,7 +925,7 @@ func (s *Store) OpenPositions(ctx context.Context) ([]domain.Position, error) {
 
 func (s *Store) ClosedPositions(ctx context.Context) ([]domain.Position, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, strategy_id, symbol, timeframe, side, entry_ts, entry_price, exit_price,
+		SELECT id, signal_key, strategy_id, symbol, timeframe, side, entry_ts, entry_price, exit_price,
 			quantity, risk_amount, pnl, exit_ts, exit_reason,
 			gross_pnl, net_pnl, r_multiple, duration_ms, ambiguous_bar,
 			entry_fee, exit_fee, slippage_entry, slippage_exit
@@ -936,7 +941,7 @@ func (s *Store) ClosedPositions(ctx context.Context) ([]domain.Position, error) 
 		var p domain.Position
 		var side string
 		var entryTS, exitTS, durMs, ambig int64
-		if err := rows.Scan(&p.ID, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS,
+		if err := rows.Scan(&p.ID, &p.SignalKey, &p.StrategyID, &p.Symbol, &p.Timeframe, &side, &entryTS,
 			&p.EntryPrice, &p.ExitPrice, &p.Quantity, &p.RiskAmount, &p.PnL, &exitTS,
 			&p.ExitReason, &p.GrossPnL, &p.NetPnL, &p.RMultiple, &durMs, &ambig,
 			&p.EntryFee, &p.ExitFee, &p.SlippageEntry, &p.SlippageExit); err != nil {
