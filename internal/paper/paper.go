@@ -68,6 +68,10 @@ type CandlestickLinkRecorder interface {
 	LinkCandlestickPosition(context.Context, int64, string, string, float64) error
 }
 
+type CandlestickExecutionRecorder interface {
+	RecordCandlestickExecution(context.Context, string, string, string, int64) error
+}
+
 const pendingOrderStatus = "paper_armed"
 
 func (e *Engine) persistPending(p pendingEntry) {
@@ -137,16 +141,19 @@ func (e *Engine) recoverPending(ctx context.Context) error {
 }
 
 type Engine struct {
-	store            domain.PositionStore
-	candles          domain.CandleStore
-	riskCtrl         domain.RiskDecider
-	cfg              Config
-	marks            domain.MarkStore
-	mu               sync.Mutex
-	pending          map[string][]pendingEntry
-	entryGate        func() bool
-	tracer           ibeval.PaperRecorder
-	candlestickLinks CandlestickLinkRecorder
+	store               domain.PositionStore
+	candles             domain.CandleStore
+	riskCtrl            domain.RiskDecider
+	cfg                 Config
+	marks               domain.MarkStore
+	mu                  sync.Mutex
+	entryMu             sync.Mutex
+	pending             map[string][]pendingEntry
+	entryGate           func() bool
+	entryStrategyFilter func(string) bool
+	tracer              ibeval.PaperRecorder
+	candlestickLinks    CandlestickLinkRecorder
+	candlestickExec     CandlestickExecutionRecorder
 }
 
 // New crea un Engine que persiste en store y delega la decisión en riskCtrl.
@@ -185,6 +192,11 @@ func (e *Engine) SetEntryGate(g func() bool) *Engine {
 	return e
 }
 
+func (e *Engine) SetEntryStrategyFilter(f func(string) bool) *Engine {
+	e.entryStrategyFilter = f
+	return e
+}
+
 // SetTracer activa el registro de órdenes/posiciones relacionadas con una
 // evaluación IB. Es opcional: sin tracer, la lógica PAPER no cambia.
 func (e *Engine) SetTracer(t ibeval.PaperRecorder) *Engine {
@@ -197,15 +209,37 @@ func (e *Engine) SetCandlestickLinkRecorder(r CandlestickLinkRecorder) *Engine {
 	return e
 }
 
+func (e *Engine) SetCandlestickExecutionRecorder(r CandlestickExecutionRecorder) *Engine {
+	e.candlestickExec = r
+	return e
+}
+
+func candlestickSignalKey(ev domain.SignalEvent) string {
+	key, _ := ev.Meta[domain.MetaKeyCandleSignal].(string)
+	if key == "" {
+		key = ev.IdempotencyKey()
+	}
+	return key
+}
+
+func (e *Engine) recordCandlestickExecution(ctx context.Context, ev domain.SignalEvent, status, reason string, positionID int64) {
+	if ev.StrategyID != domain.StrategyCandlestick || e.candlestickExec == nil {
+		return
+	}
+	if err := e.candlestickExec.RecordCandlestickExecution(ctx, candlestickSignalKey(ev), status, reason, positionID); err != nil {
+		log.Printf("paper: registrando ejecución candlestick: %v", err)
+	}
+}
+
 func (e *Engine) linkCandlestick(ctx context.Context, positionID int64, ev domain.SignalEvent, entry float64) {
 	if e.candlestickLinks == nil {
 		return
 	}
-	signalKey, _ := ev.Meta["candlestick_signal_key"].(string)
+	signalKey, _ := ev.Meta[domain.MetaKeyCandleSignal].(string)
 	if signalKey == "" {
 		return
 	}
-	detectionKey, _ := ev.Meta["candlestick_detection_key"].(string)
+	detectionKey, _ := ev.Meta[domain.MetaKeyCandleDetect].(string)
 	if err := e.candlestickLinks.LinkCandlestickPosition(ctx, positionID, signalKey, detectionKey, entry); err != nil {
 		log.Printf("paper: vinculando posición candlestick %d: %v", positionID, err)
 	}
@@ -353,6 +387,7 @@ func (e *Engine) openPending(ctx context.Context, ev domain.SignalEvent, quantit
 		decision.RiskAmount = riskAmount
 	}
 	id, err := e.store.OpenPosition(ctx, domain.Position{
+		SignalKey:  candlestickSignalKey(ev),
 		StrategyID: ev.StrategyID, Symbol: ev.Symbol, Timeframe: ev.Timeframe,
 		Side: decision.Side, EntryTS: time.Now(), EntryPrice: decision.EntryPrice,
 		StopLoss: decision.StopLoss, TakeProfit: decision.TakeProfit,
@@ -366,30 +401,70 @@ func (e *Engine) openPending(ctx context.Context, ev domain.SignalEvent, quantit
 	return id, nil
 }
 
+func (e *Engine) reassessStopsForSignalBar(ctx context.Context, ev domain.SignalEvent) {
+	if e.candles == nil || ev.BarTS.IsZero() {
+		return
+	}
+	ks, err := e.candles.RecentCandles(ctx, ev.Symbol, ev.Timeframe, 5000)
+	if err != nil {
+		log.Printf("paper: reevaluando stops de la vela de señal: %v", err)
+		return
+	}
+	for i := range ks {
+		k := ks[i]
+		if k.Start.Equal(ev.BarTS) && k.Closed {
+			e.checkStops(ctx, k, k.Start)
+			return
+		}
+	}
+}
+
 // OnSignal aplica el flujo de ejecución paper sobre una señal:
 // cierra posiciones contrarias con costes, ignora mismas direcciones,
 // evalúa riesgo y abre posición si está permitido.
 func (e *Engine) OnSignal(ctx context.Context, ev domain.SignalEvent) error {
 	if e.riskCtrl == nil {
+		e.recordCandlestickExecution(ctx, ev, "rejected", "risk_controller_missing", 0)
 		return fmt.Errorf("controlador de riesgo no configurado")
 	}
+	if e.entryStrategyFilter != nil && !e.entryStrategyFilter(ev.StrategyID) {
+		e.recordCandlestickExecution(ctx, ev, "rejected", "strategy_not_primary", 0)
+		return nil
+	}
 	if e.entryGate != nil && !e.entryGate() {
+		e.recordCandlestickExecution(ctx, ev, "rejected", "session_inactive", 0)
 		return nil
 	}
 
+	e.entryMu.Lock()
+	defer e.entryMu.Unlock()
+
+	e.reassessStopsForSignalBar(ctx, ev)
+
+	isCandlestick := ev.StrategyID == domain.StrategyCandlestick
+	signalKey := candlestickSignalKey(ev)
 	zoneLow, hasLow := paperMetaFloat(ev.Meta, "entry_zone_low")
 	zoneHigh, hasHigh := paperMetaFloat(ev.Meta, "entry_zone_high")
 	twoLimits := hasLow && hasHigh && zoneLow > 0 && zoneHigh > zoneLow
 	evaluationKey := ibeval.MetaString(ev.Meta, ibeval.MetaEvaluationKey)
-	signalKey := ev.IdempotencyKey()
 	outboxKey := ibeval.MetaString(ev.Meta, ibeval.MetaOutboxKey)
 
 	open, err := e.store.OpenPositions(ctx)
 	if err != nil {
+		e.recordCandlestickExecution(ctx, ev, "rejected", "open_positions_error", 0)
 		return fmt.Errorf("listando posiciones abiertas: %w", err)
 	}
 	for _, p := range open {
 		if p.StrategyID != ev.StrategyID || p.Symbol != ev.Symbol || p.Timeframe != ev.Timeframe {
+			continue
+		}
+		if isCandlestick {
+			sameSignal := p.SignalKey != "" && p.SignalKey == signalKey
+			sameBar := p.SignalKey == "" && p.EntryTS.Equal(ev.BarTS) && p.Side == ev.Direction
+			if sameSignal || sameBar {
+				e.recordCandlestickExecution(ctx, ev, "duplicate", "position_already_open", p.ID)
+				return nil
+			}
 			continue
 		}
 		if p.Side == ev.Direction {
@@ -405,10 +480,11 @@ func (e *Engine) OnSignal(ctx context.Context, ev domain.SignalEvent) error {
 		e.traceClosed(ctx, p.ID, "closed", "signal-contrary", exitPrice, p.Quantity)
 	}
 
-	key := ev.IdempotencyKey()
+	key := signalKey
 	e.mu.Lock()
 	if len(e.pending[key]) > 0 {
 		e.mu.Unlock()
+		e.recordCandlestickExecution(ctx, ev, "duplicate", "pending_entry_already_armed", 0)
 		return nil
 	}
 	for k, entries := range e.pending {
@@ -428,17 +504,21 @@ func (e *Engine) OnSignal(ctx context.Context, ev domain.SignalEvent) error {
 
 	decision, err := e.riskCtrl.EvaluateSignal(ctx, ev)
 	if err != nil {
+		e.recordCandlestickExecution(ctx, ev, "rejected", "risk_evaluation_error: "+err.Error(), 0)
 		return err
 	}
 	if !decision.Allowed {
+		e.recordCandlestickExecution(ctx, ev, "rejected", decision.Reason, 0)
 		return fmt.Errorf("señal rechazada: %s", decision.Reason)
 	}
 
 	if !twoLimits {
-		id, oerr := e.store.OpenPosition(ctx, domain.Position{StrategyID: ev.StrategyID, Symbol: ev.Symbol, Timeframe: ev.Timeframe, Side: decision.Side, EntryTS: time.Now(), EntryPrice: decision.EntryPrice, StopLoss: decision.StopLoss, TakeProfit: decision.TakeProfit, PartialTP: metaPartialTP(ev.Meta), Quantity: decision.Quantity, RiskAmount: decision.RiskAmount, Status: domain.PositionOpen})
+		id, oerr := e.store.OpenPosition(ctx, domain.Position{SignalKey: signalKey, StrategyID: ev.StrategyID, Symbol: ev.Symbol, Timeframe: ev.Timeframe, Side: decision.Side, EntryTS: time.Now(), EntryPrice: decision.EntryPrice, StopLoss: decision.StopLoss, TakeProfit: decision.TakeProfit, PartialTP: metaPartialTP(ev.Meta), Quantity: decision.Quantity, RiskAmount: decision.RiskAmount, Status: domain.PositionOpen})
 		if oerr != nil {
+			e.recordCandlestickExecution(ctx, ev, "rejected", "open_position_error: "+oerr.Error(), 0)
 			return fmt.Errorf("abriendo posición: %w", oerr)
 		}
+		e.recordCandlestickExecution(ctx, ev, "executed", "market", id)
 		e.linkCandlestick(ctx, id, ev, decision.EntryPrice)
 		e.trace(ctx, ibeval.PaperEvent{
 			EvaluationKey: evaluationKey, SignalKey: signalKey, OutboxKey: outboxKey,
@@ -558,7 +638,7 @@ func (e *Engine) ReconcileOpenPositions(ctx context.Context) error {
 			if err != nil {
 				break // ya cerrada
 			}
-			e.checkPosition(ctx, current, k)
+			e.checkPosition(ctx, current, k, k.Start)
 		}
 	}
 	if len(open) > 0 {
@@ -592,9 +672,28 @@ func (e *Engine) CheckStops(ctx context.Context, k domain.Kline) {
 	if !k.Closed {
 		return
 	}
-	if e.entryGate == nil || e.entryGate() {
-		e.fillPending(ctx, k)
+	e.checkStops(ctx, k, k.Start)
+}
+
+// MonitorCandle recibe cada actualización del feed (abierta o cerrada). Las
+// velas abiertas solo vigilan SL/TP con el máximo/mínimo recibido hasta ahora;
+// las entradas límite y los marks se evalúan únicamente al cierre para no
+// repintar ni anticipar señales.
+func (e *Engine) MonitorCandle(ctx context.Context, k domain.Kline) {
+	if k.Closed {
+		if e.entryGate == nil || e.entryGate() {
+			e.fillPending(ctx, k)
+		}
+		if err := e.MarkPrice(ctx, k); err != nil {
+			log.Printf("paper: mark con vela cerrada %s %s: %v", k.Symbol, k.Timeframe, err)
+		}
+		e.checkStops(ctx, k, k.Start)
+		return
 	}
+	e.checkStops(ctx, k, time.Now().UTC())
+}
+
+func (e *Engine) checkStops(ctx context.Context, k domain.Kline, exitTS time.Time) {
 	open, err := e.store.OpenPositions(ctx)
 	if err != nil {
 		log.Printf("paper: leyendo posiciones abiertas: %v", err)
@@ -602,12 +701,14 @@ func (e *Engine) CheckStops(ctx context.Context, k domain.Kline) {
 	}
 	for _, p := range open {
 		if p.Symbol == k.Symbol && p.Timeframe == k.Timeframe {
-			e.checkPosition(ctx, p, k)
+			e.checkPosition(ctx, p, k, exitTS)
 		}
 	}
 }
 
 func (e *Engine) fillPending(ctx context.Context, k domain.Kline) {
+	e.entryMu.Lock()
+	defer e.entryMu.Unlock()
 	if !k.Closed {
 		return
 	}
@@ -703,7 +804,39 @@ func (e *Engine) CancelPending() {
 	clear(e.pending)
 }
 
-func (e *Engine) checkPosition(ctx context.Context, p domain.Position, k domain.Kline) {
+func stopExitPrice(p domain.Position, k domain.Kline) float64 {
+	if k.Open > 0 {
+		switch p.Side {
+		case domain.DirectionBuy:
+			if k.Open <= p.StopLoss {
+				return k.Open
+			}
+		case domain.DirectionSell:
+			if k.Open >= p.StopLoss {
+				return k.Open
+			}
+		}
+	}
+	return p.StopLoss
+}
+
+func targetExitPrice(p domain.Position, k domain.Kline) float64 {
+	if k.Open > 0 {
+		switch p.Side {
+		case domain.DirectionBuy:
+			if k.Open >= p.TakeProfit {
+				return k.Open
+			}
+		case domain.DirectionSell:
+			if k.Open <= p.TakeProfit {
+				return k.Open
+			}
+		}
+	}
+	return p.TakeProfit
+}
+
+func (e *Engine) checkPosition(ctx context.Context, p domain.Position, k domain.Kline, exitTS time.Time) {
 	if p.Quantity <= 0 {
 		return
 	}
@@ -724,13 +857,14 @@ func (e *Engine) checkPosition(ctx context.Context, p domain.Position, k domain.
 	// se aplica cuando la vela no alcanza también el stop.
 	if hitStop {
 		ambiguous := hitPartial || hitTarget
+		fill := stopExitPrice(p, k)
 		opts := domain.CloseOptions{Reason: "stop", AmbiguousBar: ambiguous}
-		if err := e.closePosition(ctx, p.ID, p.StopLoss, k.Start, opts); err != nil {
+		if err := e.closePosition(ctx, p.ID, fill, exitTS, opts); err != nil {
 			log.Printf("paper: cerrando %d por stop (ambiguo=%v): %v", p.ID, ambiguous, err)
 			return
 		}
-		e.traceClosed(ctx, p.ID, "closed", "stop", p.StopLoss, p.Quantity)
-		log.Printf("paper: posición %d cerrada por stop (SL=%v vela L/H=%v/%v)", p.ID, p.StopLoss, k.Low, k.High)
+		e.traceClosed(ctx, p.ID, "closed", "stop", fill, p.Quantity)
+		log.Printf("paper: posición %d cerrada por stop (SL=%v fill=%v vela O/L/H=%v/%v/%v)", p.ID, p.StopLoss, fill, k.Open, k.Low, k.High)
 		return
 	}
 
@@ -738,17 +872,18 @@ func (e *Engine) checkPosition(ctx context.Context, p domain.Position, k domain.
 	// protege el resto (breakeven). Prioridad sobre el TP completo para que la
 	// primera vez que el precio toca el nivel se cierre solo la mayoría.
 	if hitPartial {
-		if err := e.applyPartial(ctx, p, k); err != nil {
+		if err := e.applyPartial(ctx, p, k, exitTS); err != nil {
 			log.Printf("paper: cierre parcial %d en %.8f: %v", p.ID, p.PartialTP, err)
 		}
 		return
 	}
 
 	if hitTarget {
-		if err := e.Close(ctx, p.ID, p.TakeProfit, k.Start, "take-profit"); err != nil {
+		fill := targetExitPrice(p, k)
+		if err := e.Close(ctx, p.ID, fill, exitTS, "take-profit"); err != nil {
 			log.Printf("paper: cerrando %d por take-profit: %v", p.ID, err)
 		} else {
-			e.traceClosed(ctx, p.ID, "closed", "take-profit", p.TakeProfit, p.Quantity)
+			e.traceClosed(ctx, p.ID, "closed", "take-profit", fill, p.Quantity)
 		}
 	}
 }
@@ -757,7 +892,7 @@ func (e *Engine) checkPosition(ctx context.Context, p domain.Position, k domain.
 // parcial y mueve el stop del resto a breakeven. Idempotente respecto al estado
 // persistido: si PartialQty > 0 la posición ya parcializó y no se vuelve a
 // aplicar (relevante al reconciliar tras un reinicio).
-func (e *Engine) applyPartial(ctx context.Context, p domain.Position, k domain.Kline) error {
+func (e *Engine) applyPartial(ctx context.Context, p domain.Position, k domain.Kline, exitTS time.Time) error {
 	if p.PartialTP <= 0 || p.PartialQty > 0 {
 		return nil
 	}
@@ -773,7 +908,7 @@ func (e *Engine) applyPartial(ctx context.Context, p domain.Position, k domain.K
 		SlippageExit:  p.PartialTP * qty * e.cfg.SlippageRate,
 		NewStopLoss:   p.EntryPrice,
 	}
-	updated, err := e.store.PartialClosePosition(ctx, p.ID, qty, p.PartialTP, k.Start, opts)
+	updated, err := e.store.PartialClosePosition(ctx, p.ID, qty, p.PartialTP, exitTS, opts)
 	if err != nil {
 		return err
 	}

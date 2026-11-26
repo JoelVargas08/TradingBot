@@ -217,6 +217,89 @@ func TestPositionUniquePerOpenStatus(t *testing.T) {
 	}
 }
 
+func candlestickPosition(signalKey string, entryPrice float64) domain.Position {
+	return domain.Position{
+		SignalKey:  signalKey,
+		StrategyID: domain.StrategyCandlestick,
+		Symbol:     "BTCUSDT",
+		Timeframe:  "5m",
+		Side:       domain.DirectionBuy,
+		EntryTS:    time.UnixMilli(1),
+		EntryPrice: entryPrice,
+		StopLoss:   entryPrice * 0.995,
+		TakeProfit: entryPrice * 1.01,
+		Quantity:   0.1,
+		RiskAmount: 100,
+		Status:     domain.PositionOpen,
+	}
+}
+
+func TestCandlestickAllowsMultipleOpenPositions(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for i, p := range []domain.Position{
+		candlestickPosition("signal-1", 60000),
+		candlestickPosition("signal-2", 60100),
+		candlestickPosition("signal-3", 60200),
+	} {
+		if _, err := s.OpenPosition(ctx, p); err != nil {
+			t.Fatalf("apertura candlestick %d: %v", i, err)
+		}
+	}
+	open, err := s.OpenPositions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 3 {
+		t.Fatalf("posiciones abiertas = %d, want 3", len(open))
+	}
+}
+
+func TestCandlestickSignalKeyIsUniqueWhileOpen(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.OpenPosition(ctx, candlestickPosition("signal-1", 60000)); err != nil {
+		t.Fatalf("primera apertura: %v", err)
+	}
+	if _, err := s.OpenPosition(ctx, candlestickPosition("signal-1", 60100)); !errors.Is(err, domain.ErrDuplicate) {
+		t.Fatalf("duplicado debería devolver ErrDuplicate, got %v", err)
+	}
+}
+
+func TestNonCandlestickStillOneOpenPosition(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.OpenPosition(ctx, position("BTCUSDT", domain.DirectionBuy, 60000, 0.1)); err != nil {
+		t.Fatalf("primera apertura: %v", err)
+	}
+	p := position("BTCUSDT", domain.DirectionSell, 60100, 0.1)
+	p.SignalKey = "signal-2"
+	if _, err := s.OpenPosition(ctx, p); !errors.Is(err, domain.ErrDuplicate) {
+		t.Fatalf("estrategia no candlestick debería conservar una posición abierta, got %v", err)
+	}
+}
+
+func TestRecordCandlestickExecution(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO candlestick_signals (signal_key, strategy_id, pattern_id, direction, symbol, timeframe, bar_ts, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"signal-1", domain.StrategyCandlestick, "morning_star", "buy", "BTCUSDT", "5m", 1, "accepted", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordCandlestickExecution(ctx, "signal-1", "executed", "market", 42); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.RecentCandlestickSignals(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ExecutionStatus != "executed" || rows[0].ExecutionReason != "market" || rows[0].PositionID != 42 {
+		t.Fatalf("auditoría inesperada: %+v", rows)
+	}
+}
+
 func TestClosePositionUpdatesPnLAndAccount(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

@@ -45,14 +45,23 @@ func TestCandlestickAuditReports(t *testing.T) {
 	if err := st.RecordDetection(ctx, "BTCUSDT", "5m", result, signalKey, "accepted", ""); err != nil {
 		t.Fatal(err)
 	}
-	a := &auditSources{store: st, now: time.Now}
+	a := &auditSources{
+		store:              st,
+		now:                time.Now,
+		candlestickPrimary: true,
+		primarySource:      "PRIMARY_STRATEGY=candlestick-patterns",
+		detectionTimeframe: "5m",
+	}
 	reports := map[string]func(context.Context, string) []string{
-		"status":   a.reportCPStatus,
-		"patterns": a.reportCPPatterns,
-		"signals":  a.reportCPSignals,
-		"rejects":  a.reportCPRejects,
-		"trades":   a.reportCPTrades,
-		"stats":    a.reportCPStats,
+		"status":     a.reportCPStatus,
+		"patterns":   a.reportCPPatterns,
+		"signals":    a.reportCPSignals,
+		"rejects":    a.reportCPRejects,
+		"trades":     a.reportCPTrades,
+		"open":       a.reportCPOpen,
+		"health":     a.reportCPHealth,
+		"controller": a.reportCPController,
+		"stats":      a.reportCPStats,
 	}
 	for name, build := range reports {
 		lines := build(ctx, "5")
@@ -73,7 +82,28 @@ func TestCandlestickAuditReports(t *testing.T) {
 		t.Fatalf("falta marca provisional: %s", stats)
 	}
 	help := strings.Join(a.reportCPHelp(ctx, ""), " ")
-	if !strings.Contains(help, "/cpstats") {
-		t.Fatalf("ayuda incompleta: %s", help)
+	for _, cmd := range []string{"/cpstats", "/cpopen", "/cphealth", "/cpcontroller"} {
+		if !strings.Contains(help, cmd) {
+			t.Fatalf("ayuda incompleta (%s): %s", cmd, help)
+		}
+	}
+	status := strings.Join(a.reportCPStatus(ctx, ""), " ")
+	for _, want := range []string{
+		"PRIMARY_STRATEGY=candlestick-patterns",
+		"Investing Bulls: disabled_for_entries (candlestick_primary)",
+		"Chandelier: disabled",
+		"Temporalidad de detección: 5m",
+	} {
+		if !strings.Contains(status, want) {
+			t.Fatalf("/cpstatus sin %q: %s", want, status)
+		}
+	}
+	health := strings.Join(a.reportCPHealth(ctx, ""), " ")
+	if !strings.Contains(health, "UNKNOWN/UNVERIFIED") {
+		t.Fatalf("/cphealth no declara estado desconocido: %s", health)
+	}
+	controller := strings.Join(a.reportCPController(ctx, ""), " ")
+	if !strings.Contains(controller, "UNKNOWN/UNVERIFIED") || !strings.Contains(controller, "no consulta GitHub") {
+		t.Fatalf("/cpcontroller inseguro: %s", controller)
 	}
 }

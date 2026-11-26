@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"tradingview-bot/internal/ingest"
-	"tradingview-bot/services"
 )
 
 // MarketController expone el control de la fuente de mercado en vivo (WEEX)
@@ -20,15 +19,41 @@ type MarketController interface {
 // MARKET_DATA_PROVIDER=weex. Cada cambio de selección reinicia el feed al
 // nuevo símbolo/timeframe/estrategia (backfill + suscripción).
 type MarketCommands struct {
-	telegram *services.TelegramService
-	market   MarketController
+	telegram       MessageSender
+	market         MarketController
+	selectionGuard func(strategyID, symbol, timeframe string) error
+	statusNote     func() string
 }
 
-func NewMarketCommands(tg *services.TelegramService, market MarketController) *MarketCommands {
+func NewMarketCommands(tg MessageSender, market MarketController) *MarketCommands {
 	return &MarketCommands{
 		telegram: tg,
 		market:   market,
 	}
+}
+
+func (m *MarketCommands) SetSelectionGuard(g func(strategyID, symbol, timeframe string) error) *MarketCommands {
+	m.selectionGuard = g
+	return m
+}
+
+func (m *MarketCommands) SetStatusNote(f func() string) *MarketCommands {
+	m.statusNote = f
+	return m
+}
+
+func (m *MarketCommands) guardSelection(strategyID, symbol, timeframe string) error {
+	if m.selectionGuard == nil {
+		return nil
+	}
+	return m.selectionGuard(strategyID, symbol, timeframe)
+}
+
+func (m *MarketCommands) statusText() string {
+	if m.statusNote == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.statusNote())
 }
 
 // HandleMarket muestra el estado del feed y la última vela recibida.
@@ -60,6 +85,9 @@ func (m *MarketCommands) HandleMarket(chatID int64) {
 	if !st.LastUpdate.IsZero() {
 		fmt.Fprintf(&b, "\nÚltima actualización: %s\n", st.LastUpdate.Format("2006-01-02 15:04:05"))
 	}
+	if note := m.statusText(); note != "" {
+		fmt.Fprintf(&b, "\n%s\n", note)
+	}
 	m.telegram.SendMessage(chatID, strings.TrimRight(b.String(), "\n"))
 }
 
@@ -72,6 +100,10 @@ func (m *MarketCommands) HandleSymbol(chatID int64, args string) {
 		return
 	}
 	strategyID, _, timeframe := m.market.Selection()
+	if err := m.guardSelection(strategyID, symbol, timeframe); err != nil {
+		m.telegram.SendMessage(chatID, fmt.Sprintf("❌ Cambio bloqueado: %v", err))
+		return
+	}
 	if err := m.market.SetSelection(strategyID, symbol, timeframe); err != nil {
 		m.telegram.SendMessage(chatID, fmt.Sprintf("❌ No se pudo cambiar el símbolo:\n%s", err))
 		return
@@ -87,6 +119,10 @@ func (m *MarketCommands) HandleTimeframe(chatID int64, args string) {
 		return
 	}
 	strategyID, symbol, _ := m.market.Selection()
+	if err := m.guardSelection(strategyID, symbol, timeframe); err != nil {
+		m.telegram.SendMessage(chatID, fmt.Sprintf("❌ Cambio bloqueado: %v", err))
+		return
+	}
 	if err := m.market.SetSelection(strategyID, symbol, timeframe); err != nil {
 		m.telegram.SendMessage(chatID, fmt.Sprintf("❌ No se pudo cambiar el timeframe:\n%s", err))
 		return
@@ -102,6 +138,10 @@ func (m *MarketCommands) HandleStrategy(chatID int64, args string) {
 		return
 	}
 	_, symbol, timeframe := m.market.Selection()
+	if err := m.guardSelection(strategyID, symbol, timeframe); err != nil {
+		m.telegram.SendMessage(chatID, fmt.Sprintf("❌ Cambio bloqueado: %v\n\n%s", err, m.statusText()))
+		return
+	}
 	if err := m.market.SetSelection(strategyID, symbol, timeframe); err != nil {
 		m.telegram.SendMessage(chatID, fmt.Sprintf("❌ No se pudo cambiar la estrategia:\n%s", err))
 		return

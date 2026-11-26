@@ -99,6 +99,28 @@ func (f *fakeSink) selectionsCount() int {
 	return len(f.selections)
 }
 
+type fakeRiskMonitor struct {
+	mu      sync.Mutex
+	candles []domain.Kline
+}
+
+func (f *fakeRiskMonitor) MonitorCandle(_ context.Context, k domain.Kline) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.candles = append(f.candles, k)
+}
+
+func (f *fakeRiskMonitor) got(closed bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, k := range f.candles {
+		if k.Closed == closed {
+			return true
+		}
+	}
+	return false
+}
+
 func waitFor(t *testing.T, d time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(d)
@@ -274,5 +296,53 @@ func TestServiceSubscribeErrorNonFatalUntilCancel(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run no retornó tras cancelar el contexto")
+	}
+}
+
+func TestServiceStrategyChangeDoesNotRestartFeed(t *testing.T) {
+	fp := newFakeProvider()
+	store := &fakeCandleStore{dup: make(map[string]bool)}
+	sink := &fakeSink{}
+	svc := NewMarketDataService(fp, store, sink, "LAST_PRICE", 300)
+
+	if err := svc.SetSelection("candlestick-patterns", "BTCUSDT", "1h"); err != nil {
+		t.Fatalf("SetSelection: %v", err)
+	}
+	if sink.selectionsCount() != 1 {
+		t.Fatalf("el motor no recibió el cambio de estrategia")
+	}
+	select {
+	case <-svc.changed:
+		t.Fatal("cambiar solo la estrategia no debe reiniciar el feed")
+	default:
+	}
+
+	if err := svc.SetSelection("candlestick-patterns", "BTCUSDT", "5m"); err != nil {
+		t.Fatalf("SetSelection: %v", err)
+	}
+	select {
+	case <-svc.changed:
+	default:
+		t.Fatal("cambiar el timeframe sí debe reiniciar el feed")
+	}
+}
+
+func TestServiceRiskMonitorReceivesOpenAndClosedCandles(t *testing.T) {
+	fp := newFakeProvider()
+	store := &fakeCandleStore{dup: make(map[string]bool)}
+	sink := &fakeSink{}
+	svc := NewMarketDataService(fp, store, sink, "LAST_PRICE", 300)
+	monitor := &fakeRiskMonitor{}
+	svc.SetRiskMonitor(monitor)
+
+	ctx := context.Background()
+	svc.onCandle(ctx, domain.Kline{Symbol: "BTCUSDT", Timeframe: "5m", Close: 100, Closed: false})
+	svc.onCandle(ctx, domain.Kline{Symbol: "BTCUSDT", Timeframe: "5m", Close: 101, Closed: true})
+
+	if !monitor.got(false) || !monitor.got(true) {
+		t.Fatal("el monitor de riesgo debe recibir velas abiertas y cerradas")
+	}
+	if sink.count() != 1 {
+		t.Fatalf("el motor de estrategias solo debe recibir la vela cerrada, got %d", sink.count())
 	}
 }

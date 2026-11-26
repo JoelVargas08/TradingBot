@@ -174,6 +174,31 @@ func TestEvaluateDefaultsWhenNoMeta(t *testing.T) {
 	}
 }
 
+func TestEvaluatePercentMetaUsesEngineEntryNotSignalClose(t *testing.T) {
+	m, _ := newTestManager()
+	ev := buySignal()
+	ev.Price = 100
+	ev.Meta = map[string]any{
+		domain.MetaKeyStopLoss:      99.85,
+		domain.MetaKeyTakeProfit:    100.30,
+		domain.MetaKeyStopLossPct:   0.0015,
+		domain.MetaKeyTakeProfitPct: 0.003,
+	}
+	d, err := m.Evaluate(context.Background(), ev)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if !d.Allowed {
+		t.Fatalf("se esperaba permitida: %s", d.Reason)
+	}
+	if mathAbs(d.StopLoss-99.85) > 1e-9 {
+		t.Errorf("stop = %.8f, want 99.85", d.StopLoss)
+	}
+	if mathAbs(d.TakeProfit-100.30) > 1e-9 {
+		t.Errorf("target = %.8f, want 100.30", d.TakeProfit)
+	}
+}
+
 func TestEvaluateRejectsBadRR(t *testing.T) {
 	m, _ := newTestManager()
 	ev := buySignal()

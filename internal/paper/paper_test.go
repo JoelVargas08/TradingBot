@@ -3,17 +3,34 @@ package paper
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"tradingview-bot/internal/domain"
 )
 
+type executionRecord struct {
+	status     string
+	reason     string
+	positionID int64
+}
+
 type memStore struct {
 	positions []domain.Position
 	account   domain.Account
 	candles   []domain.Kline
+	execs     map[string]executionRecord
 	nextID    int64
+}
+
+func (m *memStore) RecordCandlestickExecution(_ context.Context, signalKey, status, reason string, positionID int64) error {
+	if m.execs == nil {
+		m.execs = map[string]executionRecord{}
+	}
+	m.execs[signalKey] = executionRecord{status: status, reason: reason, positionID: positionID}
+	return nil
 }
 
 func (m *memStore) SaveCandle(_ context.Context, k domain.Kline) error {
@@ -53,7 +70,16 @@ func (m *memStore) RecentCandles(_ context.Context, symbol, timeframe string, li
 
 func (m *memStore) OpenPosition(_ context.Context, p domain.Position) (int64, error) {
 	for _, q := range m.positions {
-		if q.StrategyID == p.StrategyID && q.Symbol == p.Symbol && q.Timeframe == p.Timeframe && q.Status == domain.PositionOpen {
+		if q.Status != domain.PositionOpen {
+			continue
+		}
+		if p.StrategyID == domain.StrategyCandlestick {
+			if p.SignalKey != "" && q.SignalKey == p.SignalKey {
+				return 0, domain.ErrDuplicate
+			}
+			continue
+		}
+		if q.StrategyID == p.StrategyID && q.Symbol == p.Symbol && q.Timeframe == p.Timeframe {
 			return 0, domain.ErrDuplicate
 		}
 	}
@@ -197,7 +223,9 @@ func newTestEngine() (*Engine, *memStore) {
 	st := &memStore{account: domain.Account{
 		Balance: 10000, InitialBalance: 10000, PeakEquity: 10000,
 	}}
-	return New(st, noopController{}, Config{FeeRate: 0.001, SlippageRate: 0.0002}), st
+	e := New(st, noopController{}, Config{FeeRate: 0.001, SlippageRate: 0.0002})
+	e.SetCandlestickExecutionRecorder(st)
+	return e, st
 }
 
 func seedLong(t testing.TB, e *Engine, st *memStore) int64 {
@@ -219,6 +247,129 @@ func seedLong(t testing.TB, e *Engine, st *memStore) int64 {
 		t.Fatalf("OpenPosition: %v", err)
 	}
 	return id
+}
+
+func candlestickEvent(signalKey string, barTS int64, direction domain.Direction) domain.SignalEvent {
+	key := signalKey
+	if key == "" {
+		key = "signal|" + strconv.FormatInt(barTS, 10)
+	}
+	return domain.SignalEvent{
+		StrategyID: domain.StrategyCandlestick,
+		Symbol:     "BTCUSDT",
+		Timeframe:  "5m",
+		Direction:  direction,
+		Price:      100,
+		BarTS:      time.UnixMilli(barTS),
+		ReceivedAt: time.Now(),
+		Meta: map[string]any{
+			domain.MetaKeyCandleSignal: key,
+			domain.MetaKeyStopLoss:     99.5,
+			domain.MetaKeyTakeProfit:   101,
+		},
+	}
+}
+
+type blockingRisk struct {
+	entered chan struct{}
+	release chan struct{}
+	active  int32
+	max     int32
+}
+
+func (b *blockingRisk) EvaluateSignal(context.Context, domain.SignalEvent) (domain.Decision, error) {
+	cur := atomic.AddInt32(&b.active, 1)
+	for {
+		old := atomic.LoadInt32(&b.max)
+		if cur <= old || atomic.CompareAndSwapInt32(&b.max, old, cur) {
+			break
+		}
+	}
+	b.entered <- struct{}{}
+	<-b.release
+	atomic.AddInt32(&b.active, -1)
+	return domain.Decision{Allowed: false, Reason: "blocked"}, nil
+}
+
+func TestOnSignalSerializesRiskEvaluation(t *testing.T) {
+	st := &memStore{account: domain.Account{Balance: 10000, PeakEquity: 10000}}
+	riskCtrl := &blockingRisk{entered: make(chan struct{}, 4), release: make(chan struct{}, 4)}
+	e := New(st, riskCtrl, Config{})
+
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func(i int) {
+			done <- e.OnSignal(context.Background(), domain.SignalEvent{
+				StrategyID: domain.StrategyCandlestick, Symbol: "BTCUSDT", Timeframe: "5m",
+				Direction: domain.DirectionBuy, Price: 100,
+				Meta: map[string]any{domain.MetaKeyCandleSignal: strconv.Itoa(i)},
+			})
+		}(i)
+	}
+
+	<-riskCtrl.entered
+	select {
+	case <-riskCtrl.entered:
+		t.Fatal("la segunda señal evaluó riesgo antes de liberar la primera")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	riskCtrl.release <- struct{}{}
+	<-done
+	riskCtrl.release <- struct{}{}
+	<-done
+
+	if got := atomic.LoadInt32(&riskCtrl.max); got != 1 {
+		t.Fatalf("evaluaciones concurrentes = %d, want 1", got)
+	}
+}
+
+func TestCandlestickSignalsCanOpenSimultaneously(t *testing.T) {
+	e, st := newTestEngine()
+	ctx := context.Background()
+	for i, barTS := range []int64{1000, 2000, 3000} {
+		if err := e.OnSignal(ctx, candlestickEvent(fmt.Sprintf("signal-%d", i+1), barTS, domain.DirectionBuy)); err != nil {
+			t.Fatalf("OnSignal %d: %v", i, err)
+		}
+	}
+	open, err := st.OpenPositions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 3 {
+		t.Fatalf("posiciones abiertas = %d, want 3", len(open))
+	}
+	for i, p := range open {
+		want := fmt.Sprintf("signal-%d", i+1)
+		if p.SignalKey != want {
+			t.Fatalf("signal_key[%d] = %q, want %q", i, p.SignalKey, want)
+		}
+		if st.execs[want].status != "executed" {
+			t.Fatalf("ejecución no auditada para %q: %+v", want, st.execs[want])
+		}
+	}
+}
+
+func TestCandlestickDuplicateSignalDoesNotOpenSecondPosition(t *testing.T) {
+	e, st := newTestEngine()
+	ctx := context.Background()
+	ev := candlestickEvent("signal-1", 1000, domain.DirectionBuy)
+	if err := e.OnSignal(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.OnSignal(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	open, err := st.OpenPositions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 1 {
+		t.Fatalf("posiciones abiertas = %d, want 1", len(open))
+	}
+	if got := st.execs["signal-1"]; got.status != "duplicate" || got.reason != "position_already_open" {
+		t.Fatalf("auditoría de duplicado inesperada: %+v", got)
+	}
 }
 
 func TestCloseAppliesFeesAndPnL(t *testing.T) {
@@ -250,6 +401,29 @@ func TestCloseAppliesFeesAndPnL(t *testing.T) {
 	}
 	if mathAbs(st.account.Balance-(10000+wantNet)) > 0.0001 {
 		t.Errorf("balance = %.4f, want %.4f", st.account.Balance, 10000+wantNet)
+	}
+}
+
+func TestMonitorCandleOpenStopsWithoutWaitingForClose(t *testing.T) {
+	e, st := newTestEngine()
+	seedLong(t, e, st)
+	before := time.Now()
+	e.MonitorCandle(context.Background(), domain.Kline{
+		Symbol: "BTCUSDT", Timeframe: "1h",
+		Start: time.UnixMilli(2000),
+		High:  99, Low: 95, Close: 96,
+		Closed: false,
+	})
+	after := time.Now()
+	closed, _ := st.ClosedPositions(context.Background())
+	if len(closed) != 1 {
+		t.Fatalf("cerradas = %d, want 1", len(closed))
+	}
+	if closed[0].ExitReason != "stop" || closed[0].ExitPrice != 97 {
+		t.Fatalf("cierre inesperado: %+v", closed[0])
+	}
+	if closed[0].ExitTS.Before(before) || closed[0].ExitTS.After(after) {
+		t.Fatalf("exitTS = %v, want entre %v y %v", closed[0].ExitTS, before, after)
 	}
 }
 
@@ -855,4 +1029,87 @@ func TestOnSignalDoesNotArmDuplicatePendingSameDirection(t *testing.T) {
 	if lots != 1 || entries != 2 {
 		t.Fatalf("lotes = %d, entradas = %d, want 1 y 2", lots, entries)
 	}
+}
+
+func TestEntryStrategyFilterBlocksNonPrimarySignal(t *testing.T) {
+	ctx := context.Background()
+	e, st := newTestEngine()
+	e.SetEntryStrategyFilter(func(strategyID string) bool {
+		return strategyID == domain.StrategyCandlestick
+	})
+	ev := signal(domain.DirectionBuy, 100)
+	ev.StrategyID = "investing-bulls-mtf-BTCUSDT-1"
+	if err := e.OnSignal(ctx, ev); err != nil {
+		t.Fatalf("OnSignal con filtro primario: %v", err)
+	}
+	open, err := st.OpenPositions(ctx)
+	if err != nil || len(open) != 0 {
+		t.Fatalf("posiciones abiertas = %d, err=%v; want 0", len(open), err)
+	}
+}
+
+func TestStopFillUsesGapOpen(t *testing.T) {
+	ctx := context.Background()
+	e, st := newTestEngine()
+	id := seedLong(t, e, st)
+	e.CheckStops(ctx, domain.Kline{
+		Symbol: "BTCUSDT", Timeframe: "1h", Start: time.UnixMilli(2000),
+		Open: 95, High: 100, Low: 94, Close: 96, Closed: true,
+	})
+	for _, p := range st.positions {
+		if p.ID == id {
+			if p.ExitReason != "stop" || mathAbs(p.ExitPrice-95) > 1e-9 {
+				t.Fatalf("fill stop = %s @ %.4f, want stop @ 95", p.ExitReason, p.ExitPrice)
+			}
+			return
+		}
+	}
+	t.Fatalf("posición %d no encontrada", id)
+}
+
+func TestTargetFillUsesGapOpen(t *testing.T) {
+	ctx := context.Background()
+	e, st := newTestEngine()
+	id := seedLong(t, e, st)
+	e.CheckStops(ctx, domain.Kline{
+		Symbol: "BTCUSDT", Timeframe: "1h", Start: time.UnixMilli(2000),
+		Open: 112, High: 113, Low: 111, Close: 112, Closed: true,
+	})
+	for _, p := range st.positions {
+		if p.ID == id {
+			if p.ExitReason != "take-profit" || mathAbs(p.ExitPrice-112) > 1e-9 {
+				t.Fatalf("fill target = %s @ %.4f, want take-profit @ 112", p.ExitReason, p.ExitPrice)
+			}
+			return
+		}
+	}
+	t.Fatalf("posición %d no encontrada", id)
+}
+
+func TestStopPrecedesContrarySignalOnSameBar(t *testing.T) {
+	ctx := context.Background()
+	e, st := newTestEngine()
+	id := seedLong(t, e, st)
+	barTS := time.UnixMilli(2000)
+	st.SaveCandle(ctx, domain.Kline{
+		Symbol: "BTCUSDT", Timeframe: "1h", Start: barTS,
+		Open: 100, High: 101, Low: 96.5, Close: 100.5, Closed: true,
+	})
+	ev := signal(domain.DirectionSell, 100)
+	ev.BarTS = barTS
+	if err := e.OnSignal(ctx, ev); err != nil {
+		t.Fatalf("OnSignal señal contraria: %v", err)
+	}
+	for _, p := range st.positions {
+		if p.ID == id {
+			if p.ExitReason != "stop" {
+				t.Fatalf("motivo = %q, want stop", p.ExitReason)
+			}
+			if mathAbs(p.ExitPrice-97) > 1e-9 {
+				t.Fatalf("fill = %.4f, want 97", p.ExitPrice)
+			}
+			return
+		}
+	}
+	t.Fatalf("posición %d no encontrada", id)
 }

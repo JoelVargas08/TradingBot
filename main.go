@@ -19,6 +19,7 @@ import (
 	"tradingview-bot/config"
 	"tradingview-bot/handlers"
 	"tradingview-bot/internal/bus"
+	"tradingview-bot/internal/candlestickpatterns"
 	"tradingview-bot/internal/detect"
 	"tradingview-bot/internal/domain"
 	"tradingview-bot/internal/evaluator"
@@ -201,12 +202,23 @@ func main() {
 	if liveSymbol == "" {
 		liveSymbol = "BTCUSDT"
 	}
-	strategies := strategyRuntime{IBRequested: strings.TrimSpace(os.Getenv("INVESTING_BULLS_STRATEGY_ID"))}
-	strategies.Shared, strategies.SharedReason = sharedStrategyFor(cfg.LiveStrategy, strategies.IBRequested != "")
+	strategies := strategyRuntime{
+		IBRequested:        strings.TrimSpace(os.Getenv("INVESTING_BULLS_STRATEGY_ID")),
+		CandlestickPrimary: cfg.CandlestickPrimary,
+		PrimarySource:      strings.TrimSpace(cfg.PrimaryStrategy),
+		DetectionTimeframe: cfg.CandleDetectionTimeframe,
+	}
+	if strategies.CandlestickPrimary && strategies.PrimarySource == "" {
+		strategies.PrimarySource = "CANDLESTICK_PRIMARY=true"
+	}
+	strategies.Shared, strategies.SharedReason = sharedStrategyFor(cfg.LiveStrategy, strategies.IBRequested != "", strategies.CandlestickPrimary)
 	sharedSymbol := cfg.TradingSymbol
 	sharedTimeframe := cfg.TradingTimeframe
 	var ibSelection *investingbulls.LiveSelection
-	if selection, err := investingbulls.ResolveLive(ctx, sqliteStore, investingbulls.LiveRequest{
+	if strategies.CandlestickPrimary {
+		sharedTimeframe = cfg.CandleDetectionTimeframe
+		strategies.IBErr = errors.New("disabled_for_entries (candlestick_primary)")
+	} else if selection, err := investingbulls.ResolveLive(ctx, sqliteStore, investingbulls.LiveRequest{
 		Requested:        strategies.IBRequested,
 		Symbol:           liveSymbol,
 		MainTimeframe:    cfg.IBMainTimeframe,
@@ -218,34 +230,30 @@ func main() {
 	} else {
 		ibSelection = &selection
 	}
-	// Un único motor compartido: Investing Bulls usa la selección resuelta; no
-	// se crea un segundo LiveEngine evaluando el mismo modelo. Si LIVE_STRATEGY
-	// elige explícitamente otra estrategia, esa decisión manda y IB no se evalúa
-	// en paralelo (se informa como conflicto, nunca como fallback silencioso).
-	if ibSelection != nil {
-		explicitOther := cfg.LiveStrategy != "" &&
-			!strings.EqualFold(cfg.LiveStrategy, ibSelection.Strategy.ID) &&
-			!strings.EqualFold(cfg.LiveStrategy, investingbulls.LiveAlias)
-		if explicitOther {
-			strategies.IBErr = fmt.Errorf("LIVE_STRATEGY=%s tiene prioridad; Investing Bulls no se evalúa en paralelo", cfg.LiveStrategy)
-			log.Printf("ADVERTENCIA: %v", strategies.IBErr)
-		} else {
-			strategies.IB = ibSelection
-			strategies.Shared = ibSelection.Strategy.ID
-			strategies.SharedReason = "Investing Bulls resuelto en el motor compartido"
-			if symbol := strings.TrimSpace(ibSelection.Model.Symbol); symbol != "" {
-				sharedSymbol = symbol
+	if !strategies.CandlestickPrimary {
+		if ibSelection != nil {
+			explicitOther := cfg.LiveStrategy != "" &&
+				!strings.EqualFold(cfg.LiveStrategy, ibSelection.Strategy.ID) &&
+				!strings.EqualFold(cfg.LiveStrategy, investingbulls.LiveAlias)
+			if explicitOther {
+				strategies.IBErr = fmt.Errorf("LIVE_STRATEGY=%s tiene prioridad; Investing Bulls no se evalúa en paralelo", cfg.LiveStrategy)
+				log.Printf("ADVERTENCIA: %v", strategies.IBErr)
 			} else {
-				sharedSymbol = liveSymbol
+				strategies.IB = ibSelection
+				strategies.Shared = ibSelection.Strategy.ID
+				strategies.SharedReason = "Investing Bulls resuelto en el motor compartido"
+				if symbol := strings.TrimSpace(ibSelection.Model.Symbol); symbol != "" {
+					sharedSymbol = symbol
+				} else {
+					sharedSymbol = liveSymbol
+				}
+				sharedTimeframe = ibSelection.Model.Timeframes.EntryTimeframe
 			}
-			sharedTimeframe = ibSelection.Model.Timeframes.EntryTimeframe
 		}
-	}
-	if ibSelection == nil && strings.EqualFold(cfg.LiveStrategy, investingbulls.LiveAlias) {
-		// El alias no resolvió: dejarlo como estrategia activa solo haría que
-		// cada vela fallara al buscar la estrategia. Sin fallback, motor vacío.
-		strategies.Shared = strategymanager.StrategyNone
-		strategies.SharedReason = "alias Investing Bulls no resuelto: sin estrategia"
+		if ibSelection == nil && strings.EqualFold(cfg.LiveStrategy, investingbulls.LiveAlias) {
+			strategies.Shared = strategymanager.StrategyNone
+			strategies.SharedReason = "alias Investing Bulls no resuelto: sin estrategia"
+		}
 	}
 	for _, line := range strategies.LogLines() {
 		log.Println(line)
@@ -278,10 +286,17 @@ func main() {
 			SetMarkStore(sqliteStore).
 			SetTracer(sqliteStore).
 			SetCandlestickLinkRecorder(sqliteStore).
+			SetCandlestickExecutionRecorder(sqliteStore).
 			SetSessionGate(tradingSession).
 			SetEntryGate(func() bool {
 				return tradingSession == nil || tradingSession.IsActive()
 			})
+		if strategies.CandlestickPrimary {
+			paperEngine.SetEntryStrategyFilter(func(strategyID string) bool {
+				return strings.EqualFold(strategyID, domain.StrategyCandlestick)
+			})
+			log.Println("Paper: nuevas entradas limitadas a candlestick-patterns (candlestick_primary)")
+		}
 		// Inicializar la cuenta con Equity/PeakEquity en el primer arranque; no
 		// esperar al primer cierre de posición.
 		if _, err := sqliteStore.GetAccount(ctx); errors.Is(err, domain.ErrNotFound) {
@@ -315,6 +330,8 @@ func main() {
 		processorPositionController = paperEngine
 	}
 	processorSvc := processor.New(eventBus, sqliteStore, evaluatorSvc, notifierSvc, processorPositionController, tradingSession, 10000)
+	processorSvc.SetCandlestickExecutionRecorder(sqliteStore)
+	processorSvc.SetCandlestickShadow(cfg.CandlestickShadow)
 	if cfg.IBPersistenceEnabled {
 		processorSvc.SetIBReceipts(sqliteStore)
 		processorSvc.SetIBPaperLease(cfg.IBPaperLease)
@@ -323,7 +340,9 @@ func main() {
 
 	// Validador PAPER de Investing Bulls: la decisión definitiva se toma
 	// únicamente al cerrar la muestra mínima configurada (100 por defecto).
-	if strategies.IB != nil && tradingSession != nil && paperEngine != nil {
+	if strategies.CandlestickPrimary {
+		log.Println("Validador IB: no iniciado (candlestick_primary)")
+	} else if strategies.IB != nil && tradingSession != nil && paperEngine != nil {
 		go monitorInvestingBullsPaperValidation(ctx, sqliteStore, tradingSession, strategies.IB.Strategy.ID, userManager, telegram, cfg)
 	}
 
@@ -336,6 +355,18 @@ func main() {
 		liveEngine.SetIBRecorder(sqliteStore)
 	}
 	liveEngine.SetCandlestickRecorder(sqliteStore)
+	cpCfg := candlestickpatterns.DefaultConfig()
+	cpCfg.RiskMode = cfg.CandleRiskMode
+	cpCfg.StopLossPct = cfg.CandleStopLossPct
+	cpCfg.TakeProfitPct = cfg.CandleTakeProfitPct
+	cpCfg.LookbackBars = cfg.CandleLookbackBars
+	cpCfg.RiskReward = cfg.MinRR
+	cpDetector, err := candlestickpatterns.New(cpCfg)
+	if err != nil {
+		log.Fatalf("Configuración de candlestick-patterns inválida: %v", err)
+	}
+	liveEngine.SetCandlestickDetector(cpDetector)
+	log.Printf("Candlestick patterns: riesgo=%s SL=%.4f TP=%.4f R/R mínimo=%.2f velas=%d", cpCfg.EffectiveRiskMode(), cpCfg.StopLossPct, cpCfg.TakeProfitPct, cpCfg.RiskReward, cpCfg.LookbackBars)
 	// Auditoría del motor: errores persistidos en ops_events y protección
 	// frente a velas recuperadas demasiado tarde (no se opera con precios viejos).
 	liveEngine.SetEngineEventRecorder(sqliteStore).SetMaxBarLag(cfg.IBMaxBarLag)
@@ -361,7 +392,7 @@ func main() {
 	// Outbox IB: publica en el mismo bus que consume el processor. Si el proceso
 	// cae entre publicar y confirmar, el lease vence y se reintenta; el recibo
 	// duradero evita duplicar notificación/PAPER.
-	if cfg.IBPersistenceEnabled {
+	if cfg.IBPersistenceEnabled && !strategies.CandlestickPrimary {
 		outboxWorker := ibeval.NewOutboxWorker(sqliteStore, eventBus, ibeval.WorkerConfig{
 			Lease:        cfg.IBOutboxLease,
 			Visibility:   cfg.IBOutboxVisibility,
@@ -369,6 +400,10 @@ func main() {
 			PollInterval: cfg.IBOutboxWorkerInterval,
 		})
 		go outboxWorker.Run(ctx)
+	} else if cfg.IBPersistenceEnabled {
+		log.Println("Outbox IB pausado (candlestick_primary); sin publicaciones IB")
+	}
+	if cfg.IBPersistenceEnabled {
 		go func() {
 			ticker := time.NewTicker(24 * time.Hour)
 			defer ticker.Stop()
@@ -396,7 +431,9 @@ func main() {
 
 	// Motor de señales con IA (Fase 5) → publica en el mismo bus
 	var mlEngine *ml.Engine
-	if cfg.MLEnabled {
+	if cfg.MLEnabled && strategies.CandlestickPrimary {
+		log.Println("Motor ML pausado (candlestick_primary); sin publicadores adicionales")
+	} else if cfg.MLEnabled {
 		mlClient := ml.NewClient(ml.Config{
 			URL:        cfg.MLURL,
 			StrategyID: cfg.MLStrategyID,
@@ -568,7 +605,25 @@ func main() {
 			weexSink = &candleFanout{primary: liveEngine, feed: feeds}
 		}
 		marketDataService = ingest.NewMarketDataService(weexProvider, sqliteStore, weexSink, cfg.WeexPriceType, cfg.WeexBackfillBars)
+		if paperEngine != nil {
+			marketDataService.SetRiskMonitor(paperEngine)
+			log.Println("Paper SL/TP monitorizado con velas abiertas WEEX")
+		}
 		marketCommands = handlers.NewMarketCommands(telegram, marketDataService)
+		marketCommands.SetSelectionGuard(func(strategyID, symbol, timeframe string) error {
+			if !strategies.CandlestickPrimary {
+				return nil
+			}
+			if !strings.EqualFold(strings.TrimSpace(strategyID), domain.StrategyCandlestick) {
+				return fmt.Errorf("Candlestick Primary activo: %q no puede abrir nuevas entradas; requiere cambio explícito de PRIMARY_STRATEGY/CANDLESTICK_PRIMARY", strategyID)
+			}
+			if tf := strings.ToLower(strings.TrimSpace(timeframe)); tf != "" && tf != cfg.CandleDetectionTimeframe {
+				return fmt.Errorf("Candlestick Primary activo: la temporalidad de detección debe ser %s", cfg.CandleDetectionTimeframe)
+			}
+			return nil
+		}).SetStatusNote(func() string {
+			return strings.Join(strategies.Lines(), "\n")
+		})
 		// Mantener siempre disponibles los timeframes MTF de Investing Bulls
 		// (15m/5m) además del timeframe primario. El aprendizaje (/learnibmtf)
 		// puede ejecutarse antes de activar una estrategia LIVE, por lo que el
@@ -763,6 +818,9 @@ func main() {
 		return sessionDetails(ctx, strategies, marketDataService, feedMonitor, sqliteStore, feedTFs, time.Now())
 	})
 	webhookHandler := handlers.NewWebhookHandler(eventBus, cfg.WebhookSecret, sqliteStore, sqliteStore, liveEngine)
+	if strategies.CandlestickPrimary {
+		strategies.CPSummary = candlestickSessionSummary(ctx, sqliteStore)
+	}
 
 	// Polling de Telegram. El listener (internal/telegram) conserva el offset
 	// solo cuando el mensaje se ha gestionado con éxito: así ningún comando

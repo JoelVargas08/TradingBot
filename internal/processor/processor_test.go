@@ -48,6 +48,27 @@ func (r *recordingPosition) count() int {
 	return len(r.calls)
 }
 
+type executionAudit struct {
+	mu      sync.Mutex
+	records map[string]string
+}
+
+func (a *executionAudit) RecordCandlestickExecution(_ context.Context, signalKey, status, reason string, _ int64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.records == nil {
+		a.records = map[string]string{}
+	}
+	a.records[signalKey] = status + ":" + reason
+	return nil
+}
+
+func (a *executionAudit) get(key string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.records[key]
+}
+
 // testGate implementa SessionGate.
 type testGate struct {
 	active bool
@@ -183,6 +204,37 @@ func TestProcessorSeparatesTimeframesOnSameSymbol(t *testing.T) {
 	waitFor(t, 2*time.Second, func() bool { return rec.count() == 2 })
 }
 
+func TestCandlestickShadowRecordsRejectionWithoutOpeningPosition(t *testing.T) {
+	pos := &recordingPosition{}
+	p, b, _, _ := newTestPipelineWith(t, pos, true)
+	audit := &executionAudit{}
+	p.SetCandlestickExecutionRecorder(audit)
+	p.SetCandlestickShadow(true)
+	ctx := context.Background()
+
+	first := ev("BTCUSDT", domain.DirectionBuy, 1)
+	first.StrategyID = domain.StrategyCandlestick
+	first.Timeframe = "5m"
+	first.Meta = map[string]any{domain.MetaKeyCandleSignal: "shadow-1"}
+	if err := b.Publish(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool { return audit.get("shadow-1") == "rejected:shadow_mode" })
+	if pos.count() != 0 {
+		t.Fatalf("shadow abrió %d posiciones", pos.count())
+	}
+
+	p.SetCandlestickShadow(false)
+	second := ev("BTCUSDT", domain.DirectionSell, 2)
+	second.StrategyID = domain.StrategyCandlestick
+	second.Timeframe = "5m"
+	second.Meta = map[string]any{domain.MetaKeyCandleSignal: "real-2"}
+	if err := b.Publish(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool { return pos.count() == 1 })
+}
+
 func TestProcessorPersistsSignals(t *testing.T) {
 	_, b, rec, st := newTestPipeline(t)
 	ctx := context.Background()
@@ -235,5 +287,24 @@ func TestProcessorBlocksPositionWhenSessionStopped(t *testing.T) {
 	// Verificar que la señal sí llegó al notificador (se guardó).
 	if rec.count() != 1 {
 		t.Errorf("notificaciones = %d, want 1", rec.count())
+	}
+}
+
+func TestProcessorAuditsCandlestickRejectionWhenSessionStopped(t *testing.T) {
+	audit := &executionAudit{}
+	p, b, rec, _ := newTestPipelineWith(t, &recordingPosition{}, false)
+	p.SetCandlestickExecutionRecorder(audit)
+	ctx := context.Background()
+
+	sig := ev("BTCUSDT", domain.DirectionBuy, 1)
+	sig.StrategyID = domain.StrategyCandlestick
+	sig.Meta = map[string]any{domain.MetaKeyCandleSignal: "signal-1"}
+	if err := b.Publish(ctx, sig); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool { return rec.count() == 1 })
+	waitFor(t, 2*time.Second, func() bool { return audit.get("signal-1") != "" })
+	if got := audit.get("signal-1"); got != "rejected:session_inactive" {
+		t.Fatalf("auditoría inesperada: %q", got)
 	}
 }

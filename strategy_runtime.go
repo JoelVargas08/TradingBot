@@ -14,6 +14,7 @@ import (
 	"tradingview-bot/internal/health"
 	"tradingview-bot/internal/ingest"
 	"tradingview-bot/internal/investingbulls"
+	"tradingview-bot/internal/store"
 	"tradingview-bot/internal/strategymanager"
 )
 
@@ -21,21 +22,26 @@ import (
 // muestra en el log de arranque, en el aviso de Telegram y en /session para
 // que nunca quede una estrategia activa (o ausente) sin explicación.
 type strategyRuntime struct {
-	// Shared es la estrategia del motor compartido (TradingView/WEEX).
 	Shared       string
 	SharedReason string
-	// IBRequested es el valor de INVESTING_BULLS_STRATEGY_ID (ID o alias).
-	IBRequested string
-	IB          *investingbulls.LiveSelection
-	IBErr       error
+	IBRequested  string
+	IB           *investingbulls.LiveSelection
+	IBErr        error
+
+	CandlestickPrimary bool
+	PrimarySource      string
+	DetectionTimeframe string
+	CPSummary          string
 }
 
 // sharedStrategyFor decide la estrategia del motor compartido. Chandelier solo
 // opera si se elige explícitamente (LIVE_STRATEGY=chandelier) o en despliegues
 // que no piden Investing Bulls; nunca como sustituto de un IB que no resolvió.
-func sharedStrategyFor(explicit string, ibRequested bool) (string, string) {
+func sharedStrategyFor(explicit string, ibRequested, candlestickPrimary bool) (string, string) {
 	explicit = strings.TrimSpace(explicit)
 	switch {
+	case candlestickPrimary:
+		return domain.StrategyCandlestick, "Candlestick Primary (exclusivo para nuevas entradas PAPER)"
 	case explicit != "":
 		return explicit, "LIVE_STRATEGY"
 	case ibRequested:
@@ -63,11 +69,25 @@ func liveFeedTimeframes(cfg *config.Config) []string {
 }
 
 // IBActive indica si Investing Bulls quedó seleccionado.
-func (r strategyRuntime) IBActive() bool { return r.IB != nil }
+func (r strategyRuntime) IBActive() bool { return !r.CandlestickPrimary && r.IB != nil }
 
 // Lines describe la selección en texto HTML seguro.
 func (r strategyRuntime) Lines() []string {
 	var lines []string
+	if r.CandlestickPrimary {
+		lines = append(lines,
+			"Estrategia primaria: <b>CANDLESTICK PATTERNS</b>",
+			"Investing Bulls: disabled_for_entries (candlestick_primary)",
+			"Chandelier: disabled",
+			fmt.Sprintf("Temporalidad de detección: %s", html.EscapeString(r.DetectionTimeframe)),
+			"Sin patrón válido: ninguna entrada (sin fallback)",
+			fmt.Sprintf("Motor compartido: <code>%s</code> (%s)", html.EscapeString(domain.StrategyCandlestick), html.EscapeString(r.SharedReason)),
+		)
+		if r.CPSummary != "" {
+			lines = append(lines, html.EscapeString(r.CPSummary))
+		}
+		return lines
+	}
 	switch {
 	case r.IB != nil:
 		lines = append(lines, fmt.Sprintf("Investing Bulls: ✅ <code>%s</code> (%s, %s, fuente %s)",
@@ -98,6 +118,16 @@ func (r strategyRuntime) Lines() []string {
 // LogLines describe la selección en texto plano para el log del runner.
 func (r strategyRuntime) LogLines() []string {
 	var out []string
+	if r.CandlestickPrimary {
+		out = append(out,
+			"PRIMARY_STRATEGY=candlestick-patterns ("+r.PrimarySource+")",
+			"Investing Bulls: disabled_for_entries (candlestick_primary)",
+			"Chandelier: disabled",
+			fmt.Sprintf("Temporalidad de detección: %s", r.DetectionTimeframe),
+			fmt.Sprintf("Motor compartido: estrategia=%s (%s)", domain.StrategyCandlestick, r.SharedReason),
+		)
+		return out
+	}
 	if r.IB != nil {
 		out = append(out, "Investing Bulls live seleccionado: "+r.IB.Describe())
 		for _, ign := range r.IB.Ignored {
@@ -160,6 +190,28 @@ func sessionDetails(ctx context.Context, rt strategyRuntime, market *ingest.Mark
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func candlestickSessionSummary(ctx context.Context, st *store.Store) string {
+	if st == nil {
+		return ""
+	}
+	stats, err := st.CandlestickStats(ctx)
+	if err != nil {
+		return "Candlestick: estadísticas no disponibles"
+	}
+	open, err := st.OpenPositions(ctx)
+	if err != nil {
+		return "Candlestick: posiciones no disponibles"
+	}
+	cpOpen := 0
+	for _, p := range open {
+		if p.StrategyID == domain.StrategyCandlestick {
+			cpOpen++
+		}
+	}
+	return fmt.Sprintf("Detecciones: %d | aceptadas: %d | rechazadas: %d | posiciones CP abiertas: %d | cerradas: %d",
+		stats.Detections, stats.Accepted, stats.Rejected, cpOpen, stats.Trades)
 }
 
 func ageText(d time.Duration) string {

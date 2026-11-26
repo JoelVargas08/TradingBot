@@ -27,17 +27,25 @@ type Source interface {
 	Subscribe() <-chan domain.SignalEvent
 }
 
+// CandlestickExecutionRecorder permite al processor y al motor PAPER dejar
+// constancia de por qué una señal candlestick no llegó a abrir posición.
+type CandlestickExecutionRecorder interface {
+	RecordCandlestickExecution(context.Context, string, string, string, int64) error
+}
+
 type Processor struct {
-	src        Source
-	store      domain.SignalStore
-	dedupe     *dedupe.Deduplicator
-	eval       domain.Evaluator
-	notify     domain.Notifier
-	position   domain.PositionController
-	session    SessionGate
-	feed       FeedGate
-	receipts   ibeval.ReceiptStore
-	paperLease time.Duration
+	src               Source
+	store             domain.SignalStore
+	dedupe            *dedupe.Deduplicator
+	eval              domain.Evaluator
+	notify            domain.Notifier
+	position          domain.PositionController
+	session           SessionGate
+	feed              FeedGate
+	receipts          ibeval.ReceiptStore
+	candleExec        CandlestickExecutionRecorder
+	paperLease        time.Duration
+	shadowCandlestick bool
 }
 
 func New(src Source, store domain.SignalStore, eval domain.Evaluator, notify domain.Notifier, position domain.PositionController, session SessionGate, dedupeLimit int) *Processor {
@@ -59,6 +67,29 @@ func New(src Source, store domain.SignalStore, eval domain.Evaluator, notify dom
 // datos frescos las señales se registran pero no abren posiciones nuevas.
 func (p *Processor) SetFeedGate(g FeedGate) {
 	p.feed = g
+}
+
+// SetCandlestickExecutionRecorder habilita la auditoría de ejecución de señales
+// candlestick (duplicadas, sin cambio, sesión detenida o feed stale).
+func (p *Processor) SetCandlestickExecutionRecorder(r CandlestickExecutionRecorder) {
+	p.candleExec = r
+}
+
+func (p *Processor) SetCandlestickShadow(enabled bool) {
+	p.shadowCandlestick = enabled
+}
+
+func (p *Processor) recordCandlestickRejection(ctx context.Context, ev domain.SignalEvent, reason string) {
+	if ev.StrategyID != domain.StrategyCandlestick || p.candleExec == nil {
+		return
+	}
+	key, _ := ev.Meta[domain.MetaKeyCandleSignal].(string)
+	if key == "" {
+		key = ev.IdempotencyKey()
+	}
+	if err := p.candleExec.RecordCandlestickExecution(ctx, key, "rejected", reason, 0); err != nil {
+		log.Printf("auditando rechazo candlestick %s: %v", key, err)
+	}
 }
 
 // SetIBReceipts activa la entrega duradera de señales IB: señal + recibo en
@@ -99,6 +130,7 @@ func (p *Processor) handle(ctx context.Context, ev domain.SignalEvent) {
 	}
 	if p.dedupe.Seen(ev.BarKey()) {
 		log.Printf("señal duplicada por barra ignorada: %s", ev.BarKey())
+		p.recordCandlestickRejection(ctx, ev, "duplicate_bar")
 		return
 	}
 	emit, err := p.eval.Evaluate(ctx, ev)
@@ -109,12 +141,14 @@ func (p *Processor) handle(ctx context.Context, ev domain.SignalEvent) {
 	if err := p.store.SaveSignal(ctx, ev); err != nil {
 		if errors.Is(err, domain.ErrDuplicate) {
 			log.Printf("señal ya persistida, se omite notificación: %s", ev.BarKey())
+			p.recordCandlestickRejection(ctx, ev, "duplicate_signal")
 			return
 		}
 		log.Printf("error guardando señal %s: %v", ev.Key(), err)
 	}
 	if !emit {
 		log.Printf("sin cambio de dirección (%s → %s), sin notificar", ev.Key(), ev.Direction)
+		p.recordCandlestickRejection(ctx, ev, "no_direction_change")
 		return
 	}
 	observability.Log(observability.SignalCreated, "strategy", ev.StrategyID, "symbol", ev.Symbol, "timeframe", ev.Timeframe, "direction", ev.Direction, "bar_ts", ev.BarTS.UnixMilli(), "price", ev.Price)
@@ -129,6 +163,7 @@ func (p *Processor) handle(ctx context.Context, ev domain.SignalEvent) {
 			"sesión detenida: señal %s registrada pero no ejecutada",
 			ev.Key(),
 		)
+		p.recordCandlestickRejection(ctx, ev, "session_inactive")
 		return
 	}
 	if p.feed != nil && !p.feed.Healthy() {
@@ -136,6 +171,11 @@ func (p *Processor) handle(ctx context.Context, ev domain.SignalEvent) {
 			"feed de mercado stale: señal %s registrada pero no ejecutada",
 			ev.Key(),
 		)
+		p.recordCandlestickRejection(ctx, ev, "feed_stale")
+		return
+	}
+	if p.shadowCandlestick && ev.StrategyID == domain.StrategyCandlestick {
+		p.recordCandlestickRejection(ctx, ev, "shadow_mode")
 		return
 	}
 	if err := p.position.OnSignal(ctx, ev); err != nil {

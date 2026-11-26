@@ -21,19 +21,22 @@ import (
 // Ningún informe inicia/detiene la sesión, crea órdenes ni modifica estado:
 // solo consulta la base persistida y fotos en memoria del proceso.
 type auditSources struct {
-	store      *store.Store
-	feeds      func() []ingest.FeedHealth
-	feedErrors func(limit int) []ingest.ProviderError
-	engine     func() strategymanager.EngineStatus
-	engineErrs func(limit int) []strategymanager.EngineError
-	market     func() ingest.MarketStatus
-	session    func() string
-	ibStrategy string
-	ibReason   string
-	symbol     string
-	timeframes []string
-	now        func() time.Time
-	loc        *time.Location
+	store              *store.Store
+	feeds              func() []ingest.FeedHealth
+	feedErrors         func(limit int) []ingest.ProviderError
+	engine             func() strategymanager.EngineStatus
+	engineErrs         func(limit int) []strategymanager.EngineError
+	market             func() ingest.MarketStatus
+	session            func() string
+	ibStrategy         string
+	ibReason           string
+	candlestickPrimary bool
+	primarySource      string
+	detectionTimeframe string
+	symbol             string
+	timeframes         []string
+	now                func() time.Time
+	loc                *time.Location
 }
 
 func (a *auditSources) clock() time.Time {
@@ -1296,6 +1299,9 @@ func ibHelpText() string {
 		"/cpsignals [n] — señales publicadas, SL/TP y motivos de no publicación\n" +
 		"/cprejects [n] — rechazos de detección y razones\n" +
 		"/cptrades [n] — operaciones PAPER enlazadas\n" +
+		"/cpopen — posiciones abiertas y niveles SL/TP vigentes\n" +
+		"/cphealth — salud de feed y controlador (sin contacto externo)\n" +
+		"/cpcontroller — estado del controlador GitHub sin consultarlo\n" +
 		"/cpstats — métricas agregadas y por patrón\n" +
 		"/cphelp — ayuda de estilos de velas japonesas\n\n" +
 		"<b>Ejemplos</b>\n" +

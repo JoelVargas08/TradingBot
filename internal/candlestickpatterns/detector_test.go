@@ -79,7 +79,13 @@ func TestEvaluateSignalEventAndReplay(t *testing.T) {
 }
 
 func TestEvaluateRejectsRiskWithoutATR(t *testing.T) {
-	result, err := Default().Evaluate([]domain.Kline{testCandle(100, 101, 90, 100.2)})
+	cfg := DefaultConfig()
+	cfg.RiskMode = "atr"
+	detector, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := detector.Evaluate([]domain.Kline{testCandle(100, 101, 90, 100.2)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,10 +162,63 @@ func TestDirectionOverrideConfigurable(t *testing.T) {
 	}
 }
 
+func TestEvaluateUsesConfiguredLookback(t *testing.T) {
+	result, err := Default().Evaluate(withHistory([]domain.Kline{
+		testCandle(110, 111, 99, 100),
+		testCandle(96.5, 98, 96, 97),
+		testCandle(99, 107, 98.5, 106),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Bars != 3 {
+		t.Fatalf("Bars = %d, want 3", result.Bars)
+	}
+}
+
+func TestPercentRiskPlanUsesSignalCloseWithoutATR(t *testing.T) {
+	result, err := Default().Evaluate([]domain.Kline{testCandle(100, 101, 90, 100.2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Chosen == nil || result.Risk == nil || result.RejectionReason != "" {
+		t.Fatalf("evaluación incompleta: %+v", result)
+	}
+	entry := 100.2
+	wantStop := entry * (1 - 0.0015)
+	wantTarget := entry * (1 + 0.003)
+	if mathAbs(result.Risk.StopLoss-wantStop) > 1e-9 || mathAbs(result.Risk.TakeProfit-wantTarget) > 1e-9 {
+		t.Fatalf("riesgo porcentual inesperado: %+v", result.Risk)
+	}
+	if result.Risk.StopSource != "percent" || result.Risk.ATR != 0 {
+		t.Fatalf("origen de stop inesperado: %+v", result.Risk)
+	}
+	event, ok := result.ToSignalEvent("BTCUSDT", "5m", time.Now())
+	if !ok || event.Meta["risk_mode"] != "percent" {
+		t.Fatalf("señal sin modo porcentual: %+v", event.Meta)
+	}
+}
+
+func TestPercentRiskRejectsTargetBelowMinRR(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TakeProfitPct = 0.0029
+	if _, err := New(cfg); err == nil {
+		t.Fatal("configuración con R/R inferior al mínimo aceptada")
+	}
+}
+
 func TestInvalidConfigRejected(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.RiskMode = "atr"
 	cfg.ATRPeriod = 1
 	if _, err := New(cfg); err == nil {
 		t.Fatal("configuración inválida aceptada")
 	}
+}
+
+func mathAbs(v float64) float64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }

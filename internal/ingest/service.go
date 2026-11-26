@@ -27,6 +27,12 @@ type CandleSink interface {
 	SetSelection(strategyID, symbol, timeframe string) error
 }
 
+// RiskMonitor recibe todas las actualizaciones de kline, incluidas las velas
+// abiertas, para vigilar SL/TP sin repintar la detección de señales.
+type RiskMonitor interface {
+	MonitorCandle(ctx context.Context, k domain.Kline)
+}
+
 // MarketStatus resume el estado actual del feed para /market y /health.
 type MarketStatus struct {
 	Provider   string
@@ -46,9 +52,11 @@ type MarketDataService struct {
 	provider     MarketDataProvider
 	candleStore  domain.CandleStore
 	liveEngine   CandleSink
+	riskMonitor  RiskMonitor
 	priceType    string
 	backfillBars int
 
+	feedMu     sync.Mutex
 	mu         sync.RWMutex
 	strategyID string
 	symbol     string
@@ -76,6 +84,14 @@ func NewMarketDataService(provider MarketDataProvider, candleStore domain.Candle
 		symbol:       "BTCUSDT",
 		timeframe:    "1h",
 	}
+}
+
+// SetRiskMonitor enlaza el motor PAPER para que vigile SL/TP también con velas
+// abiertas de WEEX. Sin monitor el comportamiento permanece igual.
+func (s *MarketDataService) SetRiskMonitor(m RiskMonitor) {
+	s.mu.Lock()
+	s.riskMonitor = m
+	s.mu.Unlock()
 }
 
 // SetTimeframes fija los timeframes adicionales que deben mantenerse en vivo
@@ -140,7 +156,7 @@ func (s *MarketDataService) SetSelection(strategyID, symbol, timeframe string) e
 		}
 	}
 	s.mu.Lock()
-	changed := s.strategyID != strategyID || s.symbol != symbol || s.timeframe != timeframe
+	changed := s.symbol != symbol || s.timeframe != timeframe
 	s.strategyID = strategyID
 	s.symbol = symbol
 	s.timeframe = timeframe
@@ -270,13 +286,20 @@ func (s *MarketDataService) primaryTimeframe() string {
 }
 
 func (s *MarketDataService) onCandle(ctx context.Context, k domain.Kline) {
+	s.feedMu.Lock()
+	defer s.feedMu.Unlock()
+
 	s.mu.Lock()
 	s.lastCandle = k
 	s.lastUpdate = time.Now()
+	monitor := s.riskMonitor
 	s.mu.Unlock()
 
 	if err := s.candleStore.SaveCandle(ctx, k); err != nil && !errors.Is(err, domain.ErrDuplicate) {
 		log.Printf("market data: guardando vela %s %s: %v", k.Symbol, k.Timeframe, err)
+	}
+	if monitor != nil {
+		monitor.MonitorCandle(ctx, k)
 	}
 	if !k.Closed {
 		return

@@ -27,10 +27,63 @@ func TestSharedStrategyNeverFallsBackToChandelierWhenIBIsRequested(t *testing.T)
 		{"none", false, strategymanager.StrategyNone},
 	}
 	for _, c := range cases {
-		got, reason := sharedStrategyFor(c.explicit, c.ibRequested)
+		got, reason := sharedStrategyFor(c.explicit, c.ibRequested, false)
 		if got != c.want || reason == "" {
 			t.Errorf("sharedStrategyFor(%q,%t) = %q (%q), want %q", c.explicit, c.ibRequested, got, reason, c.want)
 		}
+	}
+}
+
+func TestPrimarySelectorWinsOverExplicitIBAndChandelier(t *testing.T) {
+	for _, explicit := range []string{"", "investing-bulls-mtf", "chandelier"} {
+		got, reason := sharedStrategyFor(explicit, true, true)
+		if got != domain.StrategyCandlestick || !strings.Contains(reason, "Candlestick Primary") {
+			t.Errorf("sharedStrategyFor(%q,true,true) = %q (%q)", explicit, got, reason)
+		}
+	}
+}
+
+func TestPrimaryLinesAndLogsAreUnambiguous(t *testing.T) {
+	sel := investingbulls.LiveSelection{Strategy: domain.Strategy{ID: "investing-bulls-mtf-BTCUSDT-1"}}
+	rt := strategyRuntime{
+		Shared:             domain.StrategyCandlestick,
+		SharedReason:       "Candlestick Primary (exclusivo para nuevas entradas PAPER)",
+		IBRequested:        investingbulls.LiveAlias,
+		IB:                 &sel,
+		CandlestickPrimary: true,
+		PrimarySource:      "PRIMARY_STRATEGY=candlestick-patterns",
+		DetectionTimeframe: "5m",
+	}
+	if rt.IBActive() {
+		t.Fatal("IBActive debe ser false aunque quede una selección residual")
+	}
+	lines := strings.Join(rt.Lines(), "\n")
+	for _, want := range []string{
+		"Estrategia primaria: <b>CANDLESTICK PATTERNS</b>",
+		"Investing Bulls: disabled_for_entries (candlestick_primary)",
+		"Chandelier: disabled",
+		"Temporalidad de detección: 5m",
+		"Sin patrón válido: ninguna entrada (sin fallback)",
+	} {
+		if !strings.Contains(lines, want) {
+			t.Errorf("falta %q en:\n%s", want, lines)
+		}
+	}
+	if strings.Contains(lines, "investing-bulls-mtf-BTCUSDT-1") {
+		t.Errorf("no debe mostrar IB como activo:\n%s", lines)
+	}
+	logs := strings.Join(rt.LogLines(), "\n")
+	for _, want := range []string{
+		"PRIMARY_STRATEGY=candlestick-patterns",
+		"Investing Bulls: disabled_for_entries (candlestick_primary)",
+		"Chandelier: disabled",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("falta %q en el log:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "Investing Bulls live seleccionado") {
+		t.Errorf("el log no debe anunciar IB activo:\n%s", logs)
 	}
 }
 

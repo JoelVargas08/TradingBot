@@ -116,3 +116,47 @@ func TestLoadDotEnv(t *testing.T) {
 func TestLoadDotEnvMissingFile(t *testing.T) {
 	loadDotEnv(filepath.Join(t.TempDir(), "no-existe.env"))
 }
+
+func TestPrimaryStrategyConfig(t *testing.T) {
+	t.Cleanup(func() {
+		for _, key := range []string{"PRIMARY_STRATEGY", "CANDLESTICK_PRIMARY", "CANDLESTICK_DETECTION_TIMEFRAME", "CANDLESTICK_SHADOW", "TRADING_MODE", "MODE", "LIVE_TRADING_CONFIRM", "WEEX_API_KEY", "WEEX_API_SECRET"} {
+			os.Unsetenv(key)
+		}
+	})
+	for _, key := range []string{"PRIMARY_STRATEGY", "CANDLESTICK_PRIMARY", "CANDLESTICK_DETECTION_TIMEFRAME", "CANDLESTICK_SHADOW", "TRADING_MODE", "MODE"} {
+		os.Unsetenv(key)
+	}
+
+	cfg, err := Load()
+	if err != nil || cfg.CandlestickPrimary || cfg.CandleDetectionTimeframe != "5m" || cfg.CandlestickShadow {
+		t.Fatalf("defaults: err=%v cfg=%+v", err, cfg)
+	}
+
+	os.Setenv("PRIMARY_STRATEGY", "candlestick-patterns")
+	cfg, err = Load()
+	if err != nil || !cfg.CandlestickPrimary {
+		t.Fatalf("PRIMARY_STRATEGY: err=%v primary=%t", err, cfg != nil && cfg.CandlestickPrimary)
+	}
+
+	os.Setenv("PRIMARY_STRATEGY", "")
+	os.Setenv("CANDLESTICK_PRIMARY", "true")
+	os.Setenv("CANDLESTICK_SHADOW", "true")
+	cfg, err = Load()
+	if err != nil || !cfg.CandlestickPrimary || !cfg.CandlestickShadow {
+		t.Fatalf("CANDLESTICK_PRIMARY/SHADOW: err=%v cfg=%+v", err, cfg)
+	}
+
+	os.Setenv("CANDLESTICK_DETECTION_TIMEFRAME", "15m")
+	if _, err := Load(); err == nil {
+		t.Fatal("CANDLESTICK_DETECTION_TIMEFRAME=15m con Primary debe fallar")
+	}
+
+	os.Setenv("CANDLESTICK_DETECTION_TIMEFRAME", "5m")
+	os.Setenv("TRADING_MODE", "live")
+	os.Setenv("LIVE_TRADING_CONFIRM", "true")
+	os.Setenv("WEEX_API_KEY", "k")
+	os.Setenv("WEEX_API_SECRET", "s")
+	if _, err := Load(); err == nil {
+		t.Fatal("Candlestick Primary con TRADING_MODE=live debe fallar")
+	}
+}

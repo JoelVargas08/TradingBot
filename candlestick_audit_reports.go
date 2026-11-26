@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"tradingview-bot/internal/domain"
 )
 
 const cpMinSamples = 100
@@ -50,6 +52,9 @@ func cpHelpText() string {
 		"/cpsignals [n] — últimas señales BUY/SELL y su estado",
 		"/cprejects [n] — razones de rechazo",
 		"/cptrades [n] — operaciones PAPER vinculadas",
+		"/cpopen — posiciones Candlestick abiertas",
+		"/cphealth — salud separada de feed/estrategia/controlador",
+		"/cpcontroller — estado del controlador GitHub (UNKNOWN si no se consulta)",
 		"/cpstats — métricas globales y por patrón",
 		"Todos son de solo lectura. No inician sesión ni crean operaciones.",
 	}, "\n")
@@ -78,8 +83,16 @@ func (a *auditSources) reportCPStatus(ctx context.Context, _ string) []string {
 	if stats.Trades >= cpMinSamples {
 		sampleLabel = labelOK
 	}
+	lines = append(lines, "Estrategia: candlestick-patterns")
+	if a.candlestickPrimary {
+		lines = append(lines,
+			fmt.Sprintf("PRIMARY_STRATEGY=candlestick-patterns (%s)", esc(a.primarySource)),
+			"Investing Bulls: disabled_for_entries (candlestick_primary)",
+			"Chandelier: disabled",
+			fmt.Sprintf("Temporalidad de detección: %s", esc(a.detectionTimeframe)),
+		)
+	}
 	lines = append(lines,
-		"Estrategia: candlestick-patterns",
 		fmt.Sprintf("Versión: %s", esc(version)),
 		"Modo: PAPER exclusivo; sin ruta LIVE",
 		fmt.Sprintf("Sesión: %s", esc(sessionState)),
@@ -135,10 +148,11 @@ func (a *auditSources) reportCPSignals(ctx context.Context, args string) []strin
 			label = labelWarn
 		}
 		lines = append(lines, fmt.Sprintf(
-			"%s %s | %s | %s | %s %s | SL %.4f TP %.4f | %s",
+			"%s %s | %s | %s | %s %s | SL %.4f TP %.4f | exec=%s pos=%d | %s",
 			statusIcon(label), auditTime(row.CreatedAt, a.zone()), cpDirectionIcon(row.Direction),
 			esc(row.PatternID), esc(row.Symbol), esc(row.Timeframe), row.StopLoss, row.TakeProfit,
-			esc(cpClip(row.Reason, 80))))
+			esc(row.ExecutionStatus), row.PositionID,
+			esc(cpClip(row.ExecutionReason+" "+row.Reason, 100))))
 	}
 	return lines
 }
@@ -182,11 +196,74 @@ func (a *auditSources) reportCPTrades(ctx context.Context, args string) []string
 			exit = auditTime(row.ExitTS, a.zone())
 		}
 		lines = append(lines, fmt.Sprintf(
-			"#%d %s | %s | %s %s | entry %s %.4f | exit %s %.4f | PnL %.4f",
+			"#%d %s | %s | %s %s | SL %.4f TP %.4f | entry %s %.4f | exit %s %.4f %s | fees %.4f slip %.4f | PnL %.4f",
 			row.PositionID, cpDirectionIcon(row.Side), esc(row.PatternID), esc(row.Symbol), esc(row.Timeframe),
-			auditTime(row.EntryTS, a.zone()), row.EntryPrice, exit, row.ExitPrice, row.NetPnL))
+			row.StopLoss, row.TakeProfit,
+			auditTime(row.EntryTS, a.zone()), row.EntryPrice, exit, row.ExitPrice, esc(row.ExitReason),
+			row.Fees, row.Slippage, row.NetPnL))
 	}
 	return lines
+}
+
+func (a *auditSources) reportCPOpen(ctx context.Context, _ string) []string {
+	if a.store == nil {
+		return noStore()
+	}
+	open, err := a.store.OpenPositions(ctx)
+	if err != nil {
+		return []string{"🔴 Error consultando posiciones abiertas: " + esc(err.Error())}
+	}
+	lines := []string{"<b>CANDLESTICK — POSICIONES ABIERTAS</b>"}
+	found := false
+	for _, p := range open {
+		if p.StrategyID != domain.StrategyCandlestick {
+			continue
+		}
+		found = true
+		lines = append(lines, fmt.Sprintf(
+			"#%d %s | %s %s | entrada %s %.4f | SL %.4f TP %.4f | parcial %.4f | cant %.4f",
+			p.ID, cpDirectionIcon(string(p.Side)), esc(p.Symbol), esc(p.Timeframe),
+			auditTime(p.EntryTS, a.zone()), p.EntryPrice, p.StopLoss, p.TakeProfit, p.PartialTP, p.Quantity))
+	}
+	if !found {
+		lines = append(lines, "⚪ Sin posiciones Candlestick abiertas.")
+	}
+	return lines
+}
+
+func (a *auditSources) reportCPHealth(ctx context.Context, _ string) []string {
+	lines := []string{"<b>CANDLESTICK — SALUD</b>"}
+	if a.candlestickPrimary {
+		lines = append(lines,
+			fmt.Sprintf("Selector: PRIMARY_STRATEGY=candlestick-patterns (%s)", esc(a.primarySource)),
+			"Investing Bulls: disabled_for_entries (candlestick_primary)",
+			"Chandelier: disabled",
+			fmt.Sprintf("Temporalidad de detección: %s", esc(a.detectionTimeframe)),
+		)
+	} else {
+		lines = append(lines, "Selector: modo legado (Candlestick Primary desactivado)")
+	}
+	if a.market == nil {
+		lines = append(lines, "Feed: no disponible en este proceso")
+	} else {
+		st := a.market()
+		conn := "desconectado"
+		if st.Connected {
+			conn = "conectado"
+		}
+		lines = append(lines, fmt.Sprintf("Feed: %s %s (%s %s), última actualización %s",
+			esc(st.Provider), conn, esc(st.Symbol), esc(st.Timeframe), auditTime(st.LastUpdate, a.zone())))
+	}
+	lines = append(lines, "Controlador GitHub: UNKNOWN/UNVERIFIED (los comandos read-only no consultan Actions)")
+	return lines
+}
+
+func (a *auditSources) reportCPController(context.Context, string) []string {
+	return []string{
+		"<b>CANDLESTICK — CONTROLADOR</b>",
+		"Estado: UNKNOWN/UNVERIFIED",
+		"Este comando no consulta GitHub, no inicia workflows ni detiene sesiones.",
+	}
 }
 
 func (a *auditSources) reportCPStats(ctx context.Context, _ string) []string {
