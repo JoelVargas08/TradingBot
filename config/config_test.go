@@ -3,22 +3,40 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestModeValidation(t *testing.T) {
-	os.Unsetenv("WEBHOOK_SECRET")
-	t.Cleanup(func() {
-		os.Unsetenv("WEBHOOK_SECRET")
-		os.Unsetenv("MODE")
-		os.Unsetenv("TRADING_MODE")
-		os.Unsetenv("LIVE_TRADING_CONFIRM")
-		os.Unsetenv("WEEX_API_KEY")
-		os.Unsetenv("WEEX_API_SECRET")
-	})
+func clearEnv(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatalf("limpiando %s: %v", key, err)
+		}
+	}
+}
 
-	os.Unsetenv("MODE")
-	os.Unsetenv("TRADING_MODE")
+func isolatedLoadEnv(t *testing.T) {
+	t.Helper()
+	clearEnv(t,
+		"MODE",
+		"TRADING_MODE",
+		"WEBHOOK_SECRET",
+		"TELEGRAM_ADMIN_CHAT_ID",
+		"LIVE_TRADING_CONFIRM",
+		"WEEX_API_KEY",
+		"WEEX_API_SECRET",
+		"PRIMARY_STRATEGY",
+		"CANDLESTICK_PRIMARY",
+		"CANDLESTICK_DETECTION_TIMEFRAME",
+		"CANDLESTICK_SHADOW",
+	)
+}
+
+func TestModeValidation(t *testing.T) {
+	isolatedLoadEnv(t)
+
 	if cfg, err := Load(); err != nil || cfg.Mode != "paper" {
 		t.Fatalf("sin MODE: err=%v mode=%q, esperado paper", err, func() string {
 			if cfg != nil {
@@ -29,11 +47,11 @@ func TestModeValidation(t *testing.T) {
 	}
 
 	// TRADING_MODE gana sobre MODE legacy.
-	os.Setenv("MODE", "paper")
-	os.Setenv("TRADING_MODE", "live")
-	os.Setenv("LIVE_TRADING_CONFIRM", "true")
-	os.Setenv("WEEX_API_KEY", "k")
-	os.Setenv("WEEX_API_SECRET", "s")
+	t.Setenv("MODE", "paper")
+	t.Setenv("TRADING_MODE", "live")
+	t.Setenv("LIVE_TRADING_CONFIRM", "true")
+	t.Setenv("WEEX_API_KEY", "k")
+	t.Setenv("WEEX_API_SECRET", "s")
 	if cfg, err := Load(); err != nil || cfg.Mode != "live" {
 		t.Fatalf("TRADING_MODE=live con confirmación y claves: err=%v mode=%q", err, func() string {
 			if cfg != nil {
@@ -44,30 +62,27 @@ func TestModeValidation(t *testing.T) {
 	}
 
 	// LIVE sin confirmación debe fallar.
-	os.Setenv("LIVE_TRADING_CONFIRM", "false")
+	t.Setenv("LIVE_TRADING_CONFIRM", "false")
 	if _, err := Load(); err == nil {
 		t.Fatal("TRADING_MODE=LIVE sin LIVE_TRADING_CONFIRM=true debería fallar")
 	}
 	// LIVE sin claves WEEX debe fallar.
-	os.Setenv("LIVE_TRADING_CONFIRM", "true")
-	os.Unsetenv("WEEX_API_KEY")
+	t.Setenv("LIVE_TRADING_CONFIRM", "true")
+	t.Setenv("WEEX_API_KEY", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("TRADING_MODE=LIVE sin WEEX_API_KEY debería fallar")
 	}
 
-	os.Setenv("MODE", "mars")
-	if _, err := Load(); err == nil {
-		t.Fatal("MODE=mars debería fallar")
+	clearEnv(t, "TRADING_MODE", "LIVE_TRADING_CONFIRM", "WEEX_API_KEY", "WEEX_API_SECRET")
+	t.Setenv("MODE", "mars")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MODE inválido") {
+		t.Fatalf("MODE=mars debería fallar por modo inválido: err=%v", err)
 	}
 }
 
 func TestLoadWithoutWebhookSecret(t *testing.T) {
-	os.Unsetenv("WEBHOOK_SECRET")
-	os.Unsetenv("MODE")
-	t.Cleanup(func() {
-		os.Unsetenv("WEBHOOK_SECRET")
-		os.Unsetenv("MODE")
-	})
+	isolatedLoadEnv(t)
+
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load sin WEBHOOK_SECRET: %v", err)
@@ -90,15 +105,8 @@ func TestLoadDotEnv(t *testing.T) {
 		t.Fatalf("escribiendo .env: %v", err)
 	}
 
-	os.Unsetenv("FOO_BAR")
-	os.Unsetenv("QUOTED")
-	os.Unsetenv("EXPORTED")
-	os.Setenv("QUOTED", "prioridad")
-	t.Cleanup(func() {
-		os.Unsetenv("FOO_BAR")
-		os.Unsetenv("QUOTED")
-		os.Unsetenv("EXPORTED")
-	})
+	clearEnv(t, "FOO_BAR", "QUOTED", "EXPORTED")
+	t.Setenv("QUOTED", "prioridad")
 
 	loadDotEnv(path)
 
@@ -118,45 +126,38 @@ func TestLoadDotEnvMissingFile(t *testing.T) {
 }
 
 func TestPrimaryStrategyConfig(t *testing.T) {
-	t.Cleanup(func() {
-		for _, key := range []string{"PRIMARY_STRATEGY", "CANDLESTICK_PRIMARY", "CANDLESTICK_DETECTION_TIMEFRAME", "CANDLESTICK_SHADOW", "TRADING_MODE", "MODE", "LIVE_TRADING_CONFIRM", "WEEX_API_KEY", "WEEX_API_SECRET"} {
-			os.Unsetenv(key)
-		}
-	})
-	for _, key := range []string{"PRIMARY_STRATEGY", "CANDLESTICK_PRIMARY", "CANDLESTICK_DETECTION_TIMEFRAME", "CANDLESTICK_SHADOW", "TRADING_MODE", "MODE"} {
-		os.Unsetenv(key)
-	}
+	isolatedLoadEnv(t)
 
 	cfg, err := Load()
 	if err != nil || cfg.CandlestickPrimary || cfg.CandleDetectionTimeframe != "5m" || cfg.CandlestickShadow {
 		t.Fatalf("defaults: err=%v cfg=%+v", err, cfg)
 	}
 
-	os.Setenv("PRIMARY_STRATEGY", "candlestick-patterns")
+	t.Setenv("PRIMARY_STRATEGY", "candlestick-patterns")
 	cfg, err = Load()
 	if err != nil || !cfg.CandlestickPrimary {
 		t.Fatalf("PRIMARY_STRATEGY: err=%v primary=%t", err, cfg != nil && cfg.CandlestickPrimary)
 	}
 
-	os.Setenv("PRIMARY_STRATEGY", "")
-	os.Setenv("CANDLESTICK_PRIMARY", "true")
-	os.Setenv("CANDLESTICK_SHADOW", "true")
+	t.Setenv("PRIMARY_STRATEGY", "")
+	t.Setenv("CANDLESTICK_PRIMARY", "true")
+	t.Setenv("CANDLESTICK_SHADOW", "true")
 	cfg, err = Load()
 	if err != nil || !cfg.CandlestickPrimary || !cfg.CandlestickShadow {
 		t.Fatalf("CANDLESTICK_PRIMARY/SHADOW: err=%v cfg=%+v", err, cfg)
 	}
 
-	os.Setenv("CANDLESTICK_DETECTION_TIMEFRAME", "15m")
+	t.Setenv("CANDLESTICK_DETECTION_TIMEFRAME", "15m")
 	if _, err := Load(); err == nil {
 		t.Fatal("CANDLESTICK_DETECTION_TIMEFRAME=15m con Primary debe fallar")
 	}
 
-	os.Setenv("CANDLESTICK_DETECTION_TIMEFRAME", "5m")
-	os.Setenv("TRADING_MODE", "live")
-	os.Setenv("LIVE_TRADING_CONFIRM", "true")
-	os.Setenv("WEEX_API_KEY", "k")
-	os.Setenv("WEEX_API_SECRET", "s")
-	if _, err := Load(); err == nil {
-		t.Fatal("Candlestick Primary con TRADING_MODE=live debe fallar")
+	t.Setenv("CANDLESTICK_DETECTION_TIMEFRAME", "5m")
+	t.Setenv("TRADING_MODE", "live")
+	t.Setenv("LIVE_TRADING_CONFIRM", "true")
+	t.Setenv("WEEX_API_KEY", "k")
+	t.Setenv("WEEX_API_SECRET", "s")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TRADING_MODE=paper") {
+		t.Fatalf("Candlestick Primary con TRADING_MODE=live debe fallar por bloqueo PAPER: err=%v", err)
 	}
 }
