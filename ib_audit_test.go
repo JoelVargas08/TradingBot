@@ -134,7 +134,7 @@ func TestIBAuditShowsFoundationsFromTheRealEvaluation(t *testing.T) {
 		"AUDITORÍA INVESTING BULLS", "Evaluación: <code>" + shortKey(f.rejected) + "</code>", "BTCUSDT", "1h / 15m / 5m", "Estado: <b>RECHAZADA</b>",
 		"CONTEXTO 1H: APROBADO", "ESTRUCTURA 15M: APROBADO", "CONFIRMACIÓN 5M: NO CONFIRMADO", "IMBALANCE: NO CONFIRMADO",
 		"FIBONACCI: NO EVALUADO", "MOTIVO PRINCIPAL", "Regla evaluada: último quiebre de estructura 5m en la dirección del setup",
-		"Valor observado: sell", "Umbral requerido: buy", "Vela utilizada: 2026-11-15 09:40", "Datos: válidos",
+		"Valor observado: sell", "Umbral requerido: buy", "Vela utilizada: 2026-11-15 10:40", "Datos: válidos",
 		"No se abrió operación PAPER.", "America/Havana",
 	} {
 		if !strings.Contains(out, want) {
